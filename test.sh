@@ -49,9 +49,11 @@ SITE_FILE="/etc/nginx/sites-available/${SERVICE_NAME}"
 SNIPPET="/etc/nginx/snippets/vnet-proxy.conf"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # release එකේ නැති files සඳහා fallback
 CDN_DIR="/opt/vnet-cdn-worker"     # wrangler project (WORK_DIR එකෙන් පිටත, rsync --delete එකෙන් බේරෙන්න)
-WORKER_NAME="vnet-cdn"
+WORKER_NAME="${WORKER_NAME:-vnet-cdn}"   # .env එකෙන් ආයෙ කියවනවා (load_runtime_vars)
 TS="$(date +%Y%m%d-%H%M%S)"
 SWAPPED=0
+TURNSTILE_CHANGED=0
+WORKER_NAME_CHANGED=0
 STAGE=""
 SRC=""
 REL_TAG=""
@@ -101,9 +103,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-get_env() {  # get_env KEY  -> .env එකේ current value (quotes / CR අයින් කරලා)
+get_env() {  # get_env KEY -> current value. Strip ONLY a trailing CR and matching outer quotes
+    # (never delete quotes inside a value: keys/tokens must survive a config round-trip verbatim).
+    local v
     [ -f "$ENV_FILE" ] || return 0
-    grep -E "^$1=" "$ENV_FILE" | tail -n1 | cut -d= -f2- | tr -d '"\r' || true
+    v="$(grep -E "^$1=" "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
+    v="${v%$'\r'}"
+    if [ "${#v}" -ge 2 ]; then
+        case "$v" in
+            \"*\") v="${v#\"}"; v="${v%\"}" ;;
+            \'*\') v="${v#\'}"; v="${v%\'}" ;;
+        esac
+    fi
+    printf '%s' "$v"
 }
 
 # .env එකට atomic write (mode 600, owner vnet). කිසිම වෙලාවක world-readable වෙන්නේ නෑ.
@@ -201,6 +213,78 @@ ask_flag() {  # ask_flag KEY "Prompt" DEFAULT(0/1)
         *) echo "  ❌ 0 හෝ 1 දෙන්න."; exit 1 ;;
     esac
     set_env "$key" "$REPLY_VAL"
+}
+
+# ── Turnstile keys: prompt once, persist verbatim, remember if they changed ──
+# Both the bot (/download/{slug}) and the Worker (/dl/) read these at render time.
+turnstile_key_ok() {   # advisory only - never reject a key Cloudflare may issue in a new format
+    [[ "${1:-}" =~ ^0x4[A-Za-z0-9_-]+$ ]]
+}
+
+ask_turnstile_keys() {   # Enter = keep current; sets TURNSTILE_CHANGED=1 only on a real change
+    local old_site old_secret site secret
+    old_site="$(get_env TURNSTILE_SITEKEY)"
+    old_secret="$(get_env TURNSTILE_SECRET)"
+
+    ask "TURNSTILE_SITEKEY (Cloudflare dashboard -> Turnstile widget)" TURNSTILE_SITEKEY optional
+    site="$REPLY_VAL"
+    ask_secret "TURNSTILE_SECRET (hidden)" TURNSTILE_SECRET optional
+    secret="$REPLY_VAL"
+
+    # Always write both keys so a removed/empty value cannot be silently inherited from an older .env.
+    set_env TURNSTILE_SITEKEY "$site"
+    set_env TURNSTILE_SECRET "$secret"
+    if [ "$site" != "$old_site" ] || [ "$secret" != "$old_secret" ]; then
+        TURNSTILE_CHANGED=1
+    fi
+    if [ -n "$site" ] && ! turnstile_key_ok "$site"; then
+        echo "  ⚠ TURNSTILE_SITEKEY එක සාමාන්‍ය 0x4... format එකේ නෑ - dashboard එකෙන් ආයෙ පරීක්ෂා කරන්න."
+    fi
+    if [ -n "$secret" ] && ! turnstile_key_ok "$secret"; then
+        echo "  ⚠ TURNSTILE_SECRET එක සාමාන්‍ය 0x4... format එකේ නෑ - dashboard එකෙන් ආයෙ පරීක්ෂා කරන්න."
+    fi
+    if [ -z "$site" ] || [ -z "$secret" ]; then
+        echo "  ⚠ Turnstile widget API එකක් නෑ - dashboard එකේම හදන්න:"
+        echo "    dash.cloudflare.com -> Turnstile -> Add widget ($(get_env DOMAIN) / CDN host)"
+        echo "    Sitekey/Secret ලැබුණාම Menu 4 එකෙන් .env එකට දාන්න."
+    else
+        echo "  ✅ Turnstile keys saved (sitekey: ${site:0:10}…)."
+    fi
+}
+
+ask_worker_name() {   # Cloudflare Worker script name (wrangler name + workers.dev URL + KV title)
+    local old cur
+    old="$(get_env WORKER_NAME)"; old="${old:-vnet-cdn}"
+    set_default WORKER_NAME "$old"
+    ask_valid WORKER_NAME "WORKER_NAME (Cloudflare Worker script name)" \
+        '^[A-Za-z0-9_-]+$' "Worker name එකේ අකුරු/අංක/-/_ විතරයි."
+    cur="$(get_env WORKER_NAME)"
+    if [ "$cur" != "$old" ]; then
+        WORKER_NAME_CHANGED=1
+        echo "  ✅ Worker name: $cur"
+    fi
+}
+
+turnstile_fingerprint() {   # hash of both keys -> marker for detecting manual .env edits
+    local s sec
+    s="$(get_env TURNSTILE_SITEKEY)"; sec="$(get_env TURNSTILE_SECRET)"
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s\034%s' "$s" "$sec" | sha256sum | cut -d' ' -f1
+    else
+        printf '%s\034%s' "$s" "$sec" | openssl dgst -sha256 | awk '{print $NF}'
+    fi
+}
+
+turnstile_needs_deploy() {   # 0 = Worker still has stale/empty keys -> redeploy needed
+    [ "$TURNSTILE_CHANGED" -eq 1 ] && return 0
+    [ -f "$CDN_DIR/wrangler.toml" ] || return 0
+    local fp deployed
+    fp="$(cat "$CDN_DIR/.turnstile-fingerprint" 2>/dev/null || true)"
+    [ "$fp" == "$(turnstile_fingerprint)" ] || return 0
+    deployed="$(sed -nE 's/^[[:space:]]*TURNSTILE_SITEKEY[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' \
+                "$CDN_DIR/wrangler.toml" 2>/dev/null | head -n1)"
+    [ "$deployed" == "$(get_env TURNSTILE_SITEKEY)" ] || return 0
+    return 1
 }
 
 # .env.example එකේ තියෙන හැම key එකක්ම .env එකේ තියෙනවද (value එක හිස් වුණත් ok)
@@ -309,15 +393,9 @@ configure_env() {
 
     echo ""
     echo "── Turnstile + Telegram downloads ────────────────"
-    ask_set TURNSTILE_SITEKEY "TURNSTILE_SITEKEY" optional
-    ask_secret_set TURNSTILE_SECRET "TURNSTILE_SECRET" optional
+    ask_turnstile_keys
     ask_valid TG_DL_PER_HOUR "TG_DL_PER_HOUR" '^[0-9]+$' "අංකයක් දෙන්න." optional
     ask_valid TG_DL_TICKET_TTL "TG_DL_TICKET_TTL (seconds)" '^[0-9]+$' "අංකයක් දෙන්න." optional
-    if [ -z "$(get_env TURNSTILE_SITEKEY)" ] || [ -z "$(get_env TURNSTILE_SECRET)" ]; then
-        echo "  ⚠ Turnstile widget API එකක් නෑ - dashboard එකේම හදන්න:"
-        echo "    dash.cloudflare.com -> Turnstile -> Add widget ($V_DOMAIN / CDN host)"
-        echo "    Sitekey/Secret ලැබුණාම Menu 4 එකෙන් .env එකට දාන්න."
-    fi
 
     echo ""
     echo "── Controls dashboard + Earn ─────────────────────"
@@ -327,7 +405,8 @@ configure_env() {
     ask_valid EARN_CACHE_TTL "EARN_CACHE_TTL (seconds)" '^[0-9]+$' "අංකයක් දෙන්න." optional
 
     echo ""
-    echo "── Worker flags ──────────────────────────────────"
+    echo "── Worker name & flags ───────────────────────────"
+    ask_worker_name
     ask_flag CF_WORKER_ROUTES "CF_WORKER_ROUTES (1 = custom domain route, 0 = workers.dev)" 1
     ask_flag WORKER_MEDIA "WORKER_MEDIA (1 = Worker /d + /hls routes)" 0
 
@@ -373,6 +452,7 @@ load_env_defaults() {
     set_default EARN_CACHE_TTL "64800"
     set_default CF_WORKER_ROUTES "1"
     set_default WORKER_MEDIA "0"
+    set_default WORKER_NAME "vnet-cdn"
     set_default CLOUDFLARE_API_TOKEN ""
     set_default CLOUDFLARE_ACCOUNT_ID ""
     set_default CF_ZONE_ID ""
@@ -1552,7 +1632,16 @@ deploy_cdn_worker() {
         fi
     fi
 
-    [ -n "$(get_env TURNSTILE_SITEKEY)" ] || echo "  ⚠ TURNSTILE_SITEKEY නෑ - Turnstile widget off (dashboard එකේ හදන්න)."
+    # Worker එක Turnstile sitekey එක [vars] එකෙන් කියවනවා -> මෙතන හිස් නම් browser එකේ
+    # 'Invalid input for parameter "sitekey", got ""' කියලා Turnstile script එක crash වෙනවා.
+    local ts_site ts_secret
+    ts_site="$(get_env TURNSTILE_SITEKEY)"; ts_secret="$(get_env TURNSTILE_SECRET)"
+    if [ -n "$ts_site" ] && [ -n "$ts_secret" ]; then
+        echo "  ✅ Turnstile keys loaded (sitekey: ${ts_site:0:10}…)."
+    else
+        echo "  ⚠ TURNSTILE_SITEKEY/SECRET නෑ - Worker /dl page එකේ widget එක render වෙන්නේ නෑ."
+        echo "     → dash.cloudflare.com -> Turnstile -> widget එක හදලා Menu 4 එකෙන් keys දාන්න."
+    fi
 
     ensure_node || return 1
     resolve_kv_id "$acct"
@@ -1626,6 +1715,9 @@ deploy_cdn_worker() {
         echo "  ⚠ ORIGIN_IP නෑ - $cdn_host DNS fallback එක skip කළා."
     fi
     cf_purge_cache "${CF_CDN_ZONE_ID:-$CF_ZONE_ID}"
+    # Mark the exact keys deployed, so Safe Update / Menu 4 can detect a manual .env edit
+    # and redeploy the Worker (wrangler [vars] are baked into the script at deploy time).
+    turnstile_fingerprint > "$CDN_DIR/.turnstile-fingerprint" 2>/dev/null || true
     CF_TOKEN=""
 
     local vrc=0
@@ -1689,6 +1781,7 @@ install_system_deps() {
 load_runtime_vars() {
     APP_PORT="$(get_env PORT)"; APP_PORT="${APP_PORT:-8080}"
     DOMAIN_VAL="$(get_env DOMAIN)"; DOMAIN_VAL="${DOMAIN_VAL:-$DEFAULT_DOMAIN}"
+    WORKER_NAME="$(get_env WORKER_NAME)"; WORKER_NAME="${WORKER_NAME:-vnet-cdn}"
 }
 
 run_cloudflare_setup() {
@@ -1827,7 +1920,19 @@ config_only() {
     load_runtime_vars
     run_cloudflare_setup
     fix_permissions
+    # stream_bot.py reads .env at import (load_dotenv) -> a restart is required for new keys.
     systemctl restart "$SERVICE_NAME"
+    if app_healthy; then
+        echo "  ✅ $SERVICE_NAME restarted and healthy with the updated .env."
+    else
+        echo "  ⚠ $SERVICE_NAME restart වුණත් health check fail - journalctl -u $SERVICE_NAME බලන්න."
+    fi
+    # Worker sitekey is a [var] in wrangler.toml: restarting the bot alone leaves the
+    # deployed /dl page with the OLD (often empty) sitekey -> TurnstileError in the browser.
+    if [ "$TURNSTILE_CHANGED" -eq 1 ] || [ "$WORKER_NAME_CHANGED" -eq 1 ] || turnstile_needs_deploy; then
+        echo "  → Worker name / Turnstile keys changed - redeploying Worker + purging cache..."
+        deploy_worker_if_configured
+    fi
     echo "✅ .env updated, Cloudflare synced and service restarted."
     echo "   CDN URL / B2 keys / STREAM_SECRET වෙනස් කළා නම් Menu 5 එකෙන් Worker එකත් update කරන්න."
 }
