@@ -27,8 +27,10 @@ export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1  
 #   CDN traffic needs (this script does all of it):
 #     1. boto3 installed (requirements.txt or the fallback package list)
 #     2. CDN_BASE_URL = a hostname covered by Cloudflare Universal SSL (cdn.vnet.store)
-#     3. Worker deploy (custom domain + STREAM_SECRET/B2/Turnstile secrets + KV)
-#     4. End-to-end test: /v meta + masked part + bad token (and /d + /hls probes)
+#     3. Cloudflare API: origin IP prompt, proxied A records, SSL/HTTPS/TLS settings,
+#        cache purge (all optional - missing token permissions degrade to guidance)
+#     4. Worker deploy (custom domain + STREAM_SECRET/B2/Turnstile secrets + KV)
+#     5. End-to-end test: /v meta + masked part + bad token (and /d + /hls probes)
 # =====================================================================
 SERVICE_NAME="vnet-bot"
 APP_PORT="8080"                    # uvicorn (ඇතුළත විතරයි - nginx හරහා යන්නේ)
@@ -57,6 +59,15 @@ DB_SNAPSHOT=""
 APP_IMPORTS_OK=0
 CDN_ENV_CHANGED=0
 CF_TOKEN=""
+CF_ACCOUNT=""
+CF_ZONE_ID=""
+CF_CDN_ZONE_ID=""
+CF_INIT_DONE=0
+CF_HTTP=0
+CF_BODY=""
+CF_ERR_HTTP="/tmp/vnet-cf-http.$$"
+CF_ERR_BODY="/tmp/vnet-cf-body.$$"
+ORIGIN_IP=""
 MEDIA_ROUTES_OK=0
 VENV_NEW=""
 VENV_OLD=""
@@ -83,7 +94,11 @@ check_root() {
     fi
 }
 
-cleanup() { if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi; return 0; }
+cleanup() {
+    if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+    rm -f "$CF_ERR_HTTP" "$CF_ERR_BODY" 2>/dev/null || true
+    return 0
+}
 trap cleanup EXIT
 
 get_env() {  # get_env KEY  -> .env එකේ current value (quotes / CR අයින් කරලා)
@@ -268,6 +283,14 @@ configure_env() {
     set_env PUBLIC_BASE_URL "${REPLY_VAL%/}"
 
     echo ""
+    echo "── Cloudflare automation (optional) ──────────────"
+    ask_secret_set CLOUDFLARE_API_TOKEN "CLOUDFLARE_API_TOKEN (Enter = skip API setup)" optional
+    echo "  ℹ️ Account ID / Zone ID / origin IP auto-detect හරි prompt හරි කරගන්නවා."
+    echo "     Token: dash.cloudflare.com/profile/api-tokens"
+    echo "     Permissions: Zone:Read, Zone:DNS:Edit, Zone:Settings:Edit, Cache Purge:Purge,"
+    echo "                  Account:Workers Scripts:Edit, Account:Workers KV Storage:Edit"
+
+    echo ""
     echo "── Backblaze B2 + Cloudflare CDN (optional) ──────"
     ask_set B2_ENDPOINT "B2_ENDPOINT (https://s3.us-east-005.backblazeb2.com)" optional
     ask_set B2_KEY_ID "B2_KEY_ID" optional
@@ -290,6 +313,11 @@ configure_env() {
     ask_secret_set TURNSTILE_SECRET "TURNSTILE_SECRET" optional
     ask_valid TG_DL_PER_HOUR "TG_DL_PER_HOUR" '^[0-9]+$' "අංකයක් දෙන්න." optional
     ask_valid TG_DL_TICKET_TTL "TG_DL_TICKET_TTL (seconds)" '^[0-9]+$' "අංකයක් දෙන්න." optional
+    if [ -z "$(get_env TURNSTILE_SITEKEY)" ] || [ -z "$(get_env TURNSTILE_SECRET)" ]; then
+        echo "  ⚠ Turnstile widget API එකක් නෑ - dashboard එකේම හදන්න:"
+        echo "    dash.cloudflare.com -> Turnstile -> Add widget ($V_DOMAIN / CDN host)"
+        echo "    Sitekey/Secret ලැබුණාම Menu 4 එකෙන් .env එකට දාන්න."
+    fi
 
     echo ""
     echo "── Controls dashboard + Earn ─────────────────────"
@@ -314,6 +342,11 @@ configure_env() {
     set_default EARN_CACHE_TTL "64800"
     set_default CF_WORKER_ROUTES "1"
     set_default WORKER_MEDIA "0"
+    set_default CLOUDFLARE_API_TOKEN ""
+    set_default CLOUDFLARE_ACCOUNT_ID ""
+    set_default CF_ZONE_ID ""
+    set_default CF_CDN_ZONE_ID ""
+    set_default ORIGIN_IP ""
     if [ -z "$(get_env STREAM_SECRET)" ]; then
         set_env STREAM_SECRET "$(openssl rand -hex 32)"
         echo "  🔑 STREAM_SECRET auto-generated."
@@ -340,6 +373,11 @@ load_env_defaults() {
     set_default EARN_CACHE_TTL "64800"
     set_default CF_WORKER_ROUTES "1"
     set_default WORKER_MEDIA "0"
+    set_default CLOUDFLARE_API_TOKEN ""
+    set_default CLOUDFLARE_ACCOUNT_ID ""
+    set_default CF_ZONE_ID ""
+    set_default CF_CDN_ZONE_ID ""
+    set_default ORIGIN_IP ""
     if [ -z "$(get_env STREAM_SECRET)" ]; then
         set_env STREAM_SECRET "$(openssl rand -hex 32)"
         echo "  🔑 STREAM_SECRET auto-generated."
@@ -876,24 +914,280 @@ setup_nginx_ssl() {
 # ─────────────────────────────────────────────
 # CLOUDFLARE CDN WORKER  (B2 private bucket -> Worker -> player)
 # ─────────────────────────────────────────────
-cf_api() { curl -fsS --max-time 20 -H "Authorization: Bearer $CF_TOKEN" "https://api.cloudflare.com/client/v4/$1"; }
-cf_post() { curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/json" --data "$2" "https://api.cloudflare.com/client/v4/$1"; }
+# ── Cloudflare API layer (token -> account -> zone -> DNS -> settings -> purge) ──
+# Every call is non-fatal: a missing permission prints an actionable hint and the
+# installer continues with a manual fallback instead of aborting under `set -e`.
+
+cf_perm_hint() {   # $1 context (details come from the last cf_req via temp files)
+    local ctx="${1:-api}" code body msg
+    code="$(cat "$CF_ERR_HTTP" 2>/dev/null || echo 0)"
+    body="$(cat "$CF_ERR_BODY" 2>/dev/null || echo '')"
+    msg="$(printf '%s' "$body" | jq -r '[.errors[]?.message] | join("; ")' 2>/dev/null || true)"
+    echo "  ❌ Cloudflare $ctx fail (HTTP $code${msg:+: $msg})." >&2
+    case "$ctx" in
+        verify)     echo "     → Token invalid/expired. New token: dash.cloudflare.com/profile/api-tokens" >&2 ;;
+        zones)      echo "     → Grant Zone:Read (Include → Zone → Zone → Read)." >&2 ;;
+        dns)        echo "     → Grant Zone:DNS:Edit (Include → Zone → DNS → Edit)." >&2 ;;
+        settings)   echo "     → Grant Zone:Settings:Edit (Include → Zone → Zone Settings → Edit)." >&2 ;;
+        purge)      echo "     → Grant Cache Purge:Purge (Include → Zone → Cache Purge → Purge)." >&2 ;;
+        accounts)   echo "     → Grant Account:Account Settings:Read, or set CLOUDFLARE_ACCOUNT_ID in .env." >&2 ;;
+        workers)    echo "     → Grant Account:Workers Scripts:Edit." >&2 ;;
+        workersdev) echo "     → Grant Account:Workers Scripts:Edit (workers.dev subdomain read)." >&2 ;;
+        kv)         echo "     → Grant Account:Workers KV Storage:Edit." >&2 ;;
+        *)          echo "     → Check token permissions: dash.cloudflare.com/profile/api-tokens" >&2 ;;
+    esac
+    echo "     Full set: Zone:Read, Zone:DNS:Edit, Zone:Settings:Edit, Cache Purge:Purge," >&2
+    echo "               Account:Workers Scripts:Edit, Account:Workers KV Storage:Edit" >&2
+    return 0
+}
+
+cf_req() {   # cf_req METHOD path [json] -> prints body; sets CF_HTTP / CF_BODY; rc = API success
+    local method="$1" path="$2" data="${3:-}" out code body rc=0 ok=0
+    local -a a=(-sS --max-time 25 -X "$method" -H "Authorization: Bearer $CF_TOKEN" \
+                -H "Content-Type: application/json" -w '\n%{http_code}')
+    [ -n "$data" ] && a+=(--data "$data")
+    out="$(curl "${a[@]}" "https://api.cloudflare.com/client/v4/$path" 2>/dev/null)" || rc=$?
+    code="$(printf '%s\n' "$out" | tail -n1 | tr -d '[:space:]')"
+    body="$(printf '%s\n' "$out" | sed '$d')"
+    CF_HTTP="$code"; CF_BODY="$body"
+    # subshell-safe: callers often run `x=$(cf_req ...)`, so persist details on disk
+    printf '%s' "$code" > "$CF_ERR_HTTP"
+    printf '%s' "$body" > "$CF_ERR_BODY"
+    if [ "$rc" -eq 0 ] && [[ "$code" =~ ^2[0-9][0-9]$ ]] \
+       && [ "$(printf '%s' "$body" | jq -r '.success // false' 2>/dev/null || echo false)" == "true" ]; then
+        ok=1
+    fi
+    printf '%s' "$body"
+    [ "$ok" -eq 1 ]
+}
+
+cf_api()  { cf_req GET "$@"; }
+cf_post() { cf_req POST "$1" "${2:-}"; }
+cf_patch(){ cf_req PATCH "$1" "${2:-}"; }
+
+cdn_host_from_env() {
+    local b; b="$(get_env CDN_BASE_URL)"; b="${b#*://}"
+    printf '%s' "${b%%/*}"
+}
+
+detect_public_ip() {
+    local ip="" url
+    for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+        ip="$(curl -4 -fsS --max-time 8 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+           && printf '%s' "$ip" | awk -F. '$1<=255 && $2<=255 && $3<=255 && $4<=255 {exit 0} {exit 1}'; then
+            printf '%s' "$ip"; return 0
+        fi
+        ip=""
+    done
+    return 1
+}
+
+ask_origin_ip() {   # explicit confirm/enter; Enter keeps detected/stored value
+    local detected cur ans
+    detected="$(detect_public_ip || true)"
+    cur="$(get_env ORIGIN_IP)"; cur="${cur:-$detected}"
+    echo "  ℹ️ Detected public IPv4: ${detected:-not detected}"
+    read -r -p "  VPS / origin IPv4 [${cur:-<enter IP>}]: " ans || ans=""
+    ans="${ans:-$cur}"
+    if ! [[ "$ans" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+       || ! printf '%s' "$ans" | awk -F. '$1<=255 && $2<=255 && $3<=255 && $4<=255 {exit 0} {exit 1}'; then
+        echo "  ❌ Invalid IPv4 - DNS records unchanged."; return 1
+    fi
+    if [ "$(get_env ORIGIN_IP)" != "$ans" ]; then set_env ORIGIN_IP "$ans"; fi
+    ORIGIN_IP="$ans"
+    echo "  ✅ Origin IP = $ans"
+    return 0
+}
+
+cf_init() {   # idempotent: token -> verify -> account. return 0 ok / 1 invalid / 2 skipped
+    if [ "$CF_INIT_DONE" -eq 1 ]; then
+        [ -n "$CF_TOKEN" ] && return 0
+        CF_TOKEN="$(get_env CLOUDFLARE_API_TOKEN)"
+        [ -n "$CF_TOKEN" ] && return 0
+    fi
+    CF_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
+    [ -n "$CF_TOKEN" ] || CF_TOKEN="$(get_env CLOUDFLARE_API_TOKEN)"
+    if [ -z "$CF_TOKEN" ]; then
+        echo "  ℹ️ Cloudflare API: dash.cloudflare.com/profile/api-tokens"
+        echo "     Permissions: Zone:Read, Zone:DNS:Edit, Zone:Settings:Edit, Cache Purge:Purge,"
+        echo "                  Account:Workers Scripts:Edit, Account:Workers KV Storage:Edit"
+        read -r -s -p "  Cloudflare API token (Enter = skip Cloudflare automation): " CF_TOKEN || CF_TOKEN=""
+        echo ""
+        [ -n "$CF_TOKEN" ] && set_env CLOUDFLARE_API_TOKEN "$CF_TOKEN"
+    fi
+    if [ -z "$CF_TOKEN" ]; then
+        echo "  ⏭ Cloudflare automation skipped. Manual: DNS A -> VPS IP, SSL mode = Full."
+        return 2
+    fi
+    if [ "$(get_env CLOUDFLARE_API_TOKEN)" != "$CF_TOKEN" ]; then set_env CLOUDFLARE_API_TOKEN "$CF_TOKEN"; fi
+    if ! cf_req GET user/tokens/verify >/dev/null; then
+        cf_perm_hint verify "$CF_HTTP" "$CF_BODY"
+        CF_TOKEN=""
+        return 1
+    fi
+    echo "  ✅ Cloudflare token verified."
+
+    CF_ACCOUNT="${CLOUDFLARE_ACCOUNT_ID:-}"
+    [ -n "$CF_ACCOUNT" ] || CF_ACCOUNT="$(get_env CLOUDFLARE_ACCOUNT_ID)"
+    if [ -z "$CF_ACCOUNT" ]; then
+        local lst n
+        if lst="$(cf_req GET accounts)"; then
+            n="$(printf '%s' "$lst" | jq -r '.result[]? | "\(.id) \(.name)"' 2>/dev/null | grep -c . || true)"
+            if [ "$n" -eq 1 ]; then
+                CF_ACCOUNT="${lst%% *}"
+            elif [ "$n" -gt 1 ]; then
+                echo "$lst" | sed 's/^/     /'
+                read -r -p "  Cloudflare Account ID (from list above): " CF_ACCOUNT || CF_ACCOUNT=""
+            fi
+        else
+            cf_perm_hint accounts "$CF_HTTP" "$CF_BODY"
+            echo "     → Set CLOUDFLARE_ACCOUNT_ID in .env (Menu 4) to continue."
+        fi
+    fi
+    if [ -n "$CF_ACCOUNT" ]; then
+        set_env CLOUDFLARE_ACCOUNT_ID "$CF_ACCOUNT"
+        echo "  ✅ Cloudflare account: $CF_ACCOUNT"
+    else
+        echo "  ⚠ Account ID නෑ - KV / workers.dev auto-detect සීමා වෙනවා."
+    fi
+    CF_INIT_DONE=1
+    return 0
+}
+
+cf_resolve_zone() {   # $1 hostname  $2 output-variable name
+    local host="$1" outvar="$2" root body="" id=""
+    root="$(printf '%s' "$host" | awk -F. 'NF>=2 {print $(NF-1) "." $NF}')"
+    if [ -n "$root" ] && body="$(cf_req GET "zones?name=$root&per_page=50")"; then
+        id="$(printf '%s' "$body" | jq -r --arg r "$root" '.result[]? | select(.name==$r) | .id' 2>/dev/null | head -n1)"
+    else
+        cf_perm_hint zones "$CF_HTTP" "$CF_BODY"
+    fi
+    if [ -z "$id" ]; then
+        echo "  ⚠ Zone '$root' Cloudflare account එකේ හොයාගන්න බැරි වුණා (domain එක add කරලාද?)."
+        read -r -p "  Zone ID (Enter = skip zone automation): " id || id=""
+    fi
+    printf -v "$outvar" '%s' "$id"
+    [ -n "$id" ]
+}
+
+cf_ensure_a_record() {   # $1 zone $2 host $3 ip $4 proxied(0|1) [$5 createonly]
+    local zone="$1" host="$2" ip="$3" prox="$4" only="${5:-0}" body="" id="" content="" p="" want data
+    [ -n "$zone" ] || { echo "  ⚠ $host: zone ID නෑ - DNS skip."; return 1; }
+    if ! body="$(cf_req GET "zones/$zone/dns_records?name=$host&type=A&per_page=100")"; then
+        cf_perm_hint dns "$CF_HTTP" "$CF_BODY"
+        echo "     → Manual: Cloudflare DNS → A $host → $ip (proxied) දාන්න."
+        return 1
+    fi
+    id="$(printf '%s' "$body" | jq -r --arg h "$host" '.result[]? | select(.name==$h and .type=="A") | .id' 2>/dev/null | head -n1)"
+    content="$(printf '%s' "$body" | jq -r --arg h "$host" '.result[]? | select(.name==$h and .type=="A") | .content' 2>/dev/null | head -n1)"
+    p="$(printf '%s' "$body" | jq -r --arg h "$host" '.result[]? | select(.name==$h and .type=="A") | .proxied' 2>/dev/null | head -n1)"
+    [ "$p" == "true" ] && p=1 || p=0
+    if [ -n "$id" ]; then
+        if [ "$only" == "1" ]; then
+            echo "  ✅ DNS $host දැනටමත් තියෙනවා (Worker-managed) - වෙනස් කළේ නෑ."
+            return 0
+        fi
+        if [ "$content" == "$ip" ] && [ "$p" == "$prox" ]; then
+            echo "  ✅ DNS $host -> $ip (proxied=$prox) unchanged"
+            return 0
+        fi
+    fi
+    [ "$prox" == "1" ] && want=true || want=false
+    if [ -n "$id" ]; then
+        data="$(jq -nc --arg c "$ip" --argjson v "$want" '{content:$c, proxied:$v, ttl:1}')"
+        if cf_patch "zones/$zone/dns_records/$id" "$data" >/dev/null; then
+            echo "  ✅ DNS $host -> $ip (proxied=$prox) updated"; return 0
+        fi
+    else
+        data="$(jq -nc --arg n "$host" --arg c "$ip" --argjson v "$want" '{type:"A", name:$n, content:$c, ttl:1, proxied:$v}')"
+        if cf_post "zones/$zone/dns_records" "$data" >/dev/null; then
+            echo "  ✅ DNS $host -> $ip (proxied=$prox) created"; return 0
+        fi
+    fi
+    cf_perm_hint dns "$CF_HTTP" "$CF_BODY"
+    echo "     → Manual: Cloudflare DNS → A $host → $ip (proxied=$want)."
+    return 1
+}
+
+cf_zone_settings() {   # $1 zone  $2 domain
+    local zone="$1" dom="$2" cert="/etc/letsencrypt/live/$2/fullchain.pem" ssl="full" pair key val data
+    if [ -f "$cert" ] && openssl x509 -in "$cert" -noout -checkend 604800 >/dev/null 2>&1; then ssl="strict"; fi
+    echo "  ℹ️ Cloudflare SSL mode = $ssl"
+    for pair in "ssl:$ssl" "always_use_https:on" "min_tls_version:1.2"; do
+        key="${pair%%:*}"; val="${pair#*:}"
+        data="$(jq -nc --arg v "$val" '{value:$v}')"
+        if cf_patch "zones/$zone/settings/$key" "$data" >/dev/null; then
+            echo "  ✅ Zone setting $key = $val"
+        else
+            cf_perm_hint settings "$CF_HTTP" "$CF_BODY"
+            echo "     → Manual: Cloudflare → SSL/TLS → $key = $val"
+        fi
+    done
+    return 0
+}
+
+cf_purge_cache() {   # $1 zone (optional)
+    [ -n "${1:-}" ] || return 0
+    if cf_post "zones/$1/purge_cache" '{"purge_everything":true}' >/dev/null; then
+        echo "  ✅ Cloudflare cache purged ($1)"
+    else
+        cf_perm_hint purge "$CF_HTTP" "$CF_BODY"
+        echo "     → Manual: Cloudflare → Caching → Configuration → Purge Everything."
+    fi
+    return 0
+}
+
+cloudflare_setup() {   # $1 domain  $2 cdn-host  (idempotent, never fatal)
+    local dom="$1" cdn="${2:-}" rc=0 zsite="" zcdn=""
+    cf_init || rc=$?
+    case "$rc" in
+        0) ;;
+        2) return 0 ;;
+        *) echo "  ⚠ Cloudflare API එක ස්වයංක්‍රීයව සෙට් කරන්න බැරි වුණා - manual fallback."; return 0 ;;
+    esac
+
+    if ! ask_origin_ip; then echo "  ⚠ Origin IP නෑ - DNS වෙනස් කළේ නෑ."; else
+        if cf_resolve_zone "$dom" zsite; then
+            set_env CF_ZONE_ID "$zsite"
+            echo "  ✅ Site zone: $zsite ($dom)"
+            cf_zone_settings "$zsite" "$dom"
+            cf_ensure_a_record "$zsite" "$dom" "$ORIGIN_IP" 1 || true
+        else
+            echo "  ⚠ $dom zone නෑ - DNS/SSL manual කරන්න."
+        fi
+        # CDN custom domain: Wrangler එක DNS record එක manage කරනවා. Deploy එකෙන් පස්සේ
+        # record එකක් නැත්නම් විතරක් proxied A fallback එකක් දානවා (deploy_cdn_worker එකෙන්).
+        if [ -n "$cdn" ] && [ "$(get_env CF_WORKER_ROUTES)" != "0" ] \
+           && cf_resolve_zone "$cdn" zcdn; then
+            set_env CF_CDN_ZONE_ID "$zcdn"
+            echo "  ✅ CDN zone: $zcdn ($cdn)"
+        fi
+    fi
+    return 0
+}
 
 # RATE_LIMIT KV namespace: existing wrangler.toml -> .env -> Cloudflare API list/create -> prompt
 resolve_kv_id() {   # $1 = account id (may be empty)
-    local acct="${1:-}" id="" title="$WORKER_NAME-rate-limit"
+    local acct="${1:-}" id="" title="$WORKER_NAME-rate-limit" body=""
     KV_ID=""
     if [ -f "$CDN_DIR/wrangler.toml" ]; then
         id="$(sed -nE 's/^[[:space:]]*id[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$CDN_DIR/wrangler.toml" | head -n1)"
     fi
     if [ -z "$id" ]; then id="$(get_env CF_KV_NAMESPACE_ID)"; fi
     if [ -z "$id" ] && [ -n "$acct" ]; then
-        id="$(cf_api "accounts/$acct/storage/kv/namespaces?per_page=100" 2>/dev/null \
-              | jq -r --arg t "$title" '.result[]? | select(.title==$t) | .id' 2>/dev/null | head -n1)"
+        if body="$(cf_req GET "accounts/$acct/storage/kv/namespaces?per_page=100")"; then
+            id="$(printf '%s' "$body" | jq -r --arg t "$title" '.result[]? | select(.title==$t) | .id' 2>/dev/null | head -n1)"
+        else
+            cf_perm_hint kv "$CF_HTTP" "$CF_BODY"
+        fi
         if [ -z "$id" ]; then
-            id="$(cf_post "accounts/$acct/storage/kv/namespaces" "{\"title\":\"$title\"}" 2>/dev/null \
-                  | jq -r '.result.id // empty' 2>/dev/null)"
-            if [ -n "$id" ]; then echo "  ✅ KV namespace created: $title ($id)"; fi
+            if body="$(cf_req POST "accounts/$acct/storage/kv/namespaces" "{\"title\":\"$title\"}")"; then
+                id="$(printf '%s' "$body" | jq -r '.result.id // empty' 2>/dev/null)"
+                [ -n "$id" ] && echo "  ✅ KV namespace created: $title ($id)"
+            else
+                cf_perm_hint kv "$CF_HTTP" "$CF_BODY"
+            fi
         fi
     fi
     if [ -z "$id" ]; then
@@ -1085,38 +1379,26 @@ deploy_cdn_worker() {
     done
     if [ -z "$js" ]; then echo "  ❌ cdn_worker.js නෑ (release එකේ හෝ install.sh ළඟ දාන්න)."; return 1; fi
 
-    # ── Cloudflare API token ──
-    CF_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
-    if [ -z "$CF_TOKEN" ]; then
-        echo "  ℹ️ Cloudflare API token: dash.cloudflare.com/profile/api-tokens -> 'Edit Cloudflare Workers' template"
-        echo "     (custom domain fail වුණොත් Zone -> DNS -> Edit permission එකත් දාන්න)"
-        read -r -s -p "  Cloudflare API token (Enter = Worker deploy skip): " CF_TOKEN || CF_TOKEN=""
-        echo ""
-    fi
-    if [ -z "$CF_TOKEN" ]; then echo "  ⏭ Worker deploy skip කළා."; return 2; fi
-    if [ "$(cf_api "user/tokens/verify" 2>/dev/null | jq -r '.success // false')" != "true" ]; then
-        echo "  ❌ Cloudflare token එක වලංගු නෑ."; return 1
-    fi
-
-    # account id (token එකට account කීපයක් නම් අහනවා)
-    local acct="${CLOUDFLARE_ACCOUNT_ID:-}" lst n
-    if [ -z "$acct" ]; then
-        lst="$(cf_api "accounts" 2>/dev/null | jq -r '.result[]? | "\(.id) \(.name)"' || true)"
-        n="$(printf '%s' "$lst" | grep -c . || true)"
-        if [ "$n" -eq 1 ]; then
-            acct="${lst%% *}"
-        elif [ "$n" -gt 1 ]; then
-            echo "$lst" | sed 's/^/     /'
-            read -r -p "  Account ID (උඩින් එකක්): " acct || acct=""
-        fi
-    fi
+    # ── Cloudflare token / account (via shared helper) ──
+    local init_rc=0
+    cf_init || init_rc=$?
+    case "$init_rc" in
+        0) ;;
+        2) echo "  ⏭ Worker deploy skip කළා (token නෑ)."; return 2 ;;
+        *) echo "  ⚠ Worker deploy skip කළා (token verify fail)."; return 1 ;;
+    esac
+    local acct="$CF_ACCOUNT" zcdn=""
 
     routes="$(get_env CF_WORKER_ROUTES)"; routes="${routes:-1}"
 
     # CF_WORKER_ROUTES=0 -> workers.dev host; CDN_BASE_URL ඒකට set කරනවා
     if [ "$routes" != "1" ] && [ -n "$acct" ]; then
-        local sub wurl
-        sub="$(cf_api "accounts/$acct/workers/subdomain" 2>/dev/null | jq -r '.result.subdomain // empty')"
+        local sub wurl body=""
+        if body="$(cf_req GET "accounts/$acct/workers/subdomain")"; then
+            sub="$(printf '%s' "$body" | jq -r '.result.subdomain // empty' 2>/dev/null)"
+        else
+            cf_perm_hint workersdev "$CF_HTTP" "$CF_BODY"; sub=""
+        fi
         if [ -n "$sub" ]; then
             wurl="https://$WORKER_NAME.$sub.workers.dev"
             echo "  ℹ️ workers.dev URL: $wurl"
@@ -1128,23 +1410,26 @@ deploy_cdn_worker() {
             echo "  ⚠ workers.dev subdomain හොයාගන්න බැරි වුණා - CDN_BASE_URL manual set කරන්න."
         fi
     fi
-    cdn_host="$(get_env CDN_BASE_URL)"; cdn_host="${cdn_host#*://}"; cdn_host="${cdn_host%%/*}"
+    cdn_host="$(cdn_host_from_env)"
 
-    # hostname එකේ zone එක ඔයාගේ account එකේ තියෙනවද (custom domain mode)
+    # custom-domain mode: zone ID එක API එකෙන් හොයාගන්නවා / .env එකේ තියෙනවා නම් ඒක පාවිච්චි කරනවා
     if [ "$routes" == "1" ]; then
-        local z="$cdn_host" found="" r
-        while [[ "$z" == *.* ]]; do
-            z="${z#*.}"
-            r="$(cf_api "zones?name=$z" 2>/dev/null | jq -r '.result | length' 2>/dev/null || echo "")"
-            if [ -n "$r" ] && [ "$r" != "null" ] && [ "$r" -gt 0 ] 2>/dev/null; then found="$z"; break; fi
-        done
-        if [ -n "$found" ]; then
-            echo "  ✅ Zone: $found (Cloudflare)"
+        zcdn="$(get_env CF_CDN_ZONE_ID)"
+        if [ -z "$zcdn" ]; then
+            if cf_resolve_zone "$cdn_host" zcdn; then
+                set_env CF_CDN_ZONE_ID "$zcdn"
+            else
+                zcdn=""
+            fi
+        fi
+        if [ -n "$zcdn" ]; then
+            echo "  ✅ CDN zone: $zcdn ($cdn_host)"
         else
-            echo "  ⚠ $cdn_host සඳහා zone එක Cloudflare account එකේ හොයාගන්න බැරි වුණා (token එකට Zone:Read නැතුව වෙන්නත් පුළුවන්)."
-            echo "    Domain එක Cloudflare එකේ add කරලා නැත්නම් custom domain එක වැඩ කරන්නේ නෑ."
+            echo "  ⚠ $cdn_host zone එක හොයාගන්න බැරි වුණා - custom domain එක වැඩ කරන්නේ නෑ."
         fi
     fi
+
+    [ -n "$(get_env TURNSTILE_SITEKEY)" ] || echo "  ⚠ TURNSTILE_SITEKEY නෑ - Turnstile widget off (dashboard එකේ හදන්න)."
 
     ensure_node || return 1
     resolve_kv_id "$acct"
@@ -1187,7 +1472,9 @@ deploy_cdn_worker() {
     echo "  → wrangler deploy ($WORKER_NAME -> $cdn_host)"
     if ! ( cd "$CDN_DIR" && export CLOUDFLARE_API_TOKEN="$CF_TOKEN" CI=true WRANGLER_SEND_METRICS=false \
              ${acct:+CLOUDFLARE_ACCOUNT_ID="$acct"} && npx --yes wrangler@"$WRANGLER_VERSION" deploy ); then
-        echo "  ❌ wrangler deploy fail. Token permissions (Workers Scripts:Edit, Zone:DNS:Edit) බලන්න."
+        echo "  ❌ wrangler deploy fail."
+        echo "     → Account:Workers Scripts:Edit + Zone:DNS:Edit permissions දීලා ආයෙ try කරන්න."
+        echo "     → details: dash.cloudflare.com/profile/api-tokens"
         CF_TOKEN=""
         return 1
     fi
@@ -1206,6 +1493,16 @@ deploy_cdn_worker() {
         rm -f "$sf"; CF_TOKEN=""; echo "  ❌ secrets upload fail."; return 1
     fi
     rm -f "$sf"
+
+    # Wrangler custom-domain එක DNS record එකක් නොහැදුවොත් විතරක් proxied A fallback එකක් දානවා.
+    # තියෙන record එකක් කවදාවත් overwrite කරන්නේ නෑ (Worker-managed record එක රකින්න).
+    local origin; origin="${ORIGIN_IP:-$(get_env ORIGIN_IP)}"
+    if [ "$routes" == "1" ] && [ -n "$zcdn" ] && [ -n "$origin" ]; then
+        cf_ensure_a_record "$zcdn" "$cdn_host" "$origin" 1 1 || true
+    elif [ "$routes" == "1" ] && [ -n "$zcdn" ]; then
+        echo "  ⚠ ORIGIN_IP නෑ - $cdn_host DNS fallback එක skip කළා."
+    fi
+    cf_purge_cache "${CF_CDN_ZONE_ID:-$CF_ZONE_ID}"
     CF_TOKEN=""
 
     local vrc=0
@@ -1271,6 +1568,11 @@ load_runtime_vars() {
     DOMAIN_VAL="$(get_env DOMAIN)"; DOMAIN_VAL="${DOMAIN_VAL:-$DEFAULT_DOMAIN}"
 }
 
+run_cloudflare_setup() {
+    echo "  → Cloudflare API: origin IP / DNS / SSL / HTTPS / TLS settings..."
+    cloudflare_setup "$DOMAIN_VAL" "$(cdn_host_from_env)"
+}
+
 start_and_check() {
     echo "  → Starting $SERVICE_NAME..."
     systemctl restart "$SERVICE_NAME"
@@ -1330,8 +1632,8 @@ full_install() {
     write_service
     apply_files
     start_and_check
-    echo "[7/8] Setting up Nginx + SSL for $DOMAIN_VAL ..."
-    echo "  ℹ️ Cloudflare Proxy (orange cloud) නම් SSL mode = Full / Full (strict)."
+    echo "[7/8] Cloudflare DNS/SSL + Nginx + SSL for $DOMAIN_VAL ..."
+    run_cloudflare_setup
     setup_nginx_ssl "$DOMAIN_VAL"
     echo "[8/8] Cloudflare CDN Worker (B2 hot tier)..."
     deploy_worker_if_configured
@@ -1350,6 +1652,7 @@ safe_update() {
     write_service
     apply_files
     start_and_check
+    run_cloudflare_setup
     if [ ! -f "$SITE_FILE" ]; then
         echo "  → Nginx config නෑ - setup කරනවා."
         setup_nginx_ssl "$DOMAIN_VAL"
@@ -1383,10 +1686,15 @@ full_reinstall() {
     swap_venv "$VENV_NEW"
     fix_permissions
     start_and_check
-    echo "[7/8] Re-applying Nginx + SSL..."
+    echo "[7/8] Re-applying Cloudflare + Nginx + SSL..."
+    run_cloudflare_setup
     setup_nginx_ssl "$DOMAIN_VAL"
-    echo "[8/8] Cloudflare CDN Worker..."
+    echo "[8/8] Cloudflare CDN Worker + cache purge..."
     deploy_worker_if_configured
+    if [ -n "$(get_env CLOUDFLARE_API_TOKEN)" ]; then
+        cf_init >/dev/null 2>&1 || true
+        cf_purge_cache "$CF_ZONE_ID"
+    fi
     print_final
 }
 
@@ -1394,9 +1702,10 @@ config_only() {
     [ -f "$ENV_FILE" ] || { echo "❌ $ENV_FILE නෑ. මුලින් Full Install (Menu 1) run කරන්න."; exit 1; }
     configure_env
     load_runtime_vars
+    run_cloudflare_setup
     fix_permissions
     systemctl restart "$SERVICE_NAME"
-    echo "✅ .env updated and service restarted."
+    echo "✅ .env updated, Cloudflare synced and service restarted."
     echo "   CDN URL / B2 keys / STREAM_SECRET වෙනස් කළා නම් Menu 5 එකෙන් Worker එකත් update කරන්න."
 }
 
@@ -1404,6 +1713,7 @@ worker_only() {
     [ -f "$ENV_FILE" ] || { echo "❌ $ENV_FILE නෑ. මුලින් Full Install (Menu 1) run කරන්න."; exit 1; }
     load_env_defaults
     load_runtime_vars
+    run_cloudflare_setup
     CDN_RC=0
     deploy_cdn_worker || CDN_RC=$?
     if [ "$CDN_RC" -eq 0 ]; then auto_worker_media; fi
@@ -1422,6 +1732,7 @@ show_status() {
     journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
     if [ -f "$ENV_FILE" ]; then
         echo "  WORKER_MEDIA=$(get_env WORKER_MEDIA)  CF_WORKER_ROUTES=$(get_env CF_WORKER_ROUTES)  CDN_BASE_URL=$(get_env CDN_BASE_URL)"
+        echo "  ORIGIN_IP=$(get_env ORIGIN_IP)  CF_ZONE_ID=$(get_env CF_ZONE_ID)  CF_CDN_ZONE_ID=$(get_env CF_CDN_ZONE_ID)"
     fi
     if [ -x "$WORK_DIR/venv/bin/yt-dlp" ]; then echo "  yt-dlp: $WORK_DIR/venv/bin/yt-dlp"; else echo "  yt-dlp: ❌ missing"; fi
     if command -v ffmpeg >/dev/null 2>&1; then echo "  ffmpeg: $(ffmpeg -version 2>/dev/null | head -n1)"; else echo "  ffmpeg: ❌ missing"; fi
