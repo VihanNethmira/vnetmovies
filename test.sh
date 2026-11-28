@@ -1,0 +1,1472 @@
+#!/bin/bash
+# source කරන්න එපා (exit එකකදී SSH window එකම වැහෙනවා):  sudo bash install.sh
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    echo "❌ Run as:  sudo bash install.sh   ('source' කරන්න එපා)" >&2
+    return 1 2>/dev/null || exit 1
+fi
+set -Eeuo pipefail
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1   # apt needrestart dialog එක නවත්තනවා
+
+# =====================================================================
+# 🎬 VNET MOVIES - DEPLOYMENT TOOL  (GitHub Release -> VPS)
+#   App  : stream_bot.py  (FastAPI + Pyrogram + TeleBot)
+#   View : templates/player.html
+#   Web  : Nginx (HTTPS :443, port නැති clean URL) -> 127.0.0.1:8080
+#   CDN  : Backblaze B2 (private) + Cloudflare Worker (cdn_worker.js)
+#
+#   Flows:
+#     1. Full Install   - fresh server: .env prompts, systemd, Nginx/SSL, Worker
+#     2. Safe Update    - keep .env / DB / subs / sessions / venv, sync files, restart
+#     3. Full Reinstall - back up state, rebuild venv, resync, re-apply the whole stack
+#     4. Config only    - edit .env + restart
+#     5. Worker only    - deploy/fix the Cloudflare Worker + verify
+#
+#   tiered_storage.py / worker_media.py / controls.py are imported natively by
+#   stream_bot.py now, so there is NO apply_patches.py step anymore.
+#
+#   CDN traffic needs (this script does all of it):
+#     1. boto3 installed (requirements.txt or the fallback package list)
+#     2. CDN_BASE_URL = a hostname covered by Cloudflare Universal SSL (cdn.vnet.store)
+#     3. Worker deploy (custom domain + STREAM_SECRET/B2/Turnstile secrets + KV)
+#     4. End-to-end test: /v meta + masked part + bad token (and /d + /hls probes)
+# =====================================================================
+SERVICE_NAME="vnet-bot"
+APP_PORT="8080"                    # uvicorn (ඇතුළත විතරයි - nginx හරහා යන්නේ)
+DEFAULT_DOMAIN="mov.vnet.store"
+GITHUB_REPO="${GITHUB_REPO:-VihanNethmira/vnetmovies}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"   # private repo නම් විතරයි
+ASSET_NAME="VNET_Movies.zip"       # release asset එක; නැත්නම් source zipball එක පාවිච්චි කරනවා
+WRANGLER_VERSION="${WRANGLER_VERSION:-4}"
+
+WORK_DIR="/var/www/vnet-movie-site"
+ENV_FILE="$WORK_DIR/.env"
+BACKUP_DIR="$WORK_DIR/backups"
+PREV_DIR="$BACKUP_DIR/previous-release"
+RUN_USER="vnet"
+SITE_FILE="/etc/nginx/sites-available/${SERVICE_NAME}"
+SNIPPET="/etc/nginx/snippets/vnet-proxy.conf"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # release එකේ නැති files සඳහා fallback
+CDN_DIR="/opt/vnet-cdn-worker"     # wrangler project (WORK_DIR එකෙන් පිටත, rsync --delete එකෙන් බේරෙන්න)
+WORKER_NAME="vnet-cdn"
+TS="$(date +%Y%m%d-%H%M%S)"
+SWAPPED=0
+STAGE=""
+SRC=""
+REL_TAG=""
+DB_SNAPSHOT=""
+APP_IMPORTS_OK=0
+CDN_ENV_CHANGED=0
+CF_TOKEN=""
+MEDIA_ROUTES_OK=0
+VENV_NEW=""
+VENV_OLD=""
+VENV_SWAPPED=0
+KV_ID=""
+WORKER_MEDIA_CHANGED=0
+
+# release එකෙන් නැවත ලියවෙන්න බැරි server files
+RSYNC_EXCL=(
+    --exclude=/.env --exclude=/links.db --exclude=/links.db-wal --exclude=/links.db-shm
+    --exclude=/links.db-journal --exclude='/*.session' --exclude='/*.session-journal'
+    --exclude=/venv/ --exclude=/venv.new*/ --exclude=/venv.old*/ --exclude=/venv.bad*/
+    --exclude=/subs/ --exclude=/backups/ --exclude=/.release_tag
+    --exclude=__pycache__/
+)
+
+# ─────────────────────────────────────────────
+# HELPER FUNCTIONS
+# ─────────────────────────────────────────────
+check_root() {
+    if [ "$EUID" -ne 0 ]; then
+        echo "❌ Please run as root (sudo bash install.sh)"
+        exit 1
+    fi
+}
+
+cleanup() { if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi; return 0; }
+trap cleanup EXIT
+
+get_env() {  # get_env KEY  -> .env එකේ current value (quotes / CR අයින් කරලා)
+    [ -f "$ENV_FILE" ] || return 0
+    grep -E "^$1=" "$ENV_FILE" | tail -n1 | cut -d= -f2- | tr -d '"\r' || true
+}
+
+# .env එකට atomic write (mode 600, owner vnet). කිසිම වෙලාවක world-readable වෙන්නේ නෑ.
+set_env() {  # set_env KEY VALUE
+    local tmp; tmp="$(mktemp "${ENV_FILE}.XXXXXX")" || return 1
+    chmod 600 "$tmp"
+    if [ -f "$ENV_FILE" ]; then grep -v "^$1=" "$ENV_FILE" > "$tmp" || true; fi
+    printf '%s=%s\n' "$1" "$2" >> "$tmp"
+    if id "$RUN_USER" >/dev/null 2>&1; then chown "$RUN_USER:$RUN_USER" "$tmp" 2>/dev/null || true; fi
+    mv -f "$tmp" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+}
+
+# CRLF -> LF විතරයි. sed -i වගේ inode/mode/owner නැති කරන්නේ නෑ.
+normalize_env() {
+    [ -f "$ENV_FILE" ] || return 0
+    local tmp; tmp="$(mktemp "${ENV_FILE}.XXXXXX")" || return 1
+    chmod 600 "$tmp"
+    tr -d '\r' < "$ENV_FILE" > "$tmp"
+    if id "$RUN_USER" >/dev/null 2>&1; then chown "$RUN_USER:$RUN_USER" "$tmp" 2>/dev/null || true; fi
+    mv -f "$tmp" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+}
+
+set_default() {  # set_default KEY VALUE  -> key එක නැත්නම් විතරයි ලියන්නේ
+    if [ -z "$(get_env "$1")" ]; then set_env "$1" "$2"; fi
+}
+
+ask() {      # ask "Prompt" KEY [optional] -> REPLY_VAL (Enter = current value තියාගන්නවා)
+    local cur; cur="$(get_env "$2")"
+    if [ -n "$cur" ]; then
+        read -r -p "  $1 [$cur]: " REPLY_VAL || REPLY_VAL=""
+        REPLY_VAL="${REPLY_VAL:-$cur}"
+    elif [ "${3:-}" == "optional" ]; then
+        read -r -p "  $1 (Enter = skip): " REPLY_VAL || REPLY_VAL=""
+    else
+        read -r -p "  $1: " REPLY_VAL || REPLY_VAL=""
+    fi
+}
+
+ask_secret() {  # ask_secret "Prompt" KEY [optional] -> REPLY_VAL (input echo වෙන්නේ නෑ)
+    local cur; cur="$(get_env "$2")"
+    if [ -n "$cur" ]; then
+        read -r -s -p "  $1 [Enter = keep current]: " REPLY_VAL || REPLY_VAL=""
+    elif [ "${3:-}" == "optional" ]; then
+        read -r -s -p "  $1 (Enter = skip): " REPLY_VAL || REPLY_VAL=""
+    else
+        read -r -s -p "  $1: " REPLY_VAL || REPLY_VAL=""
+    fi
+    printf '\n'
+    if [ -z "$REPLY_VAL" ]; then REPLY_VAL="$cur"; fi
+}
+
+ask_set() {  # ask_set KEY "Prompt" [optional]
+    ask "$2" "$1" "${3:-}"
+    if [ -z "$REPLY_VAL" ]; then
+        if [ "${3:-}" == "optional" ]; then return 0; fi
+        echo "  ❌ $1 හිස් වෙන්න බෑ."; exit 1
+    fi
+    set_env "$1" "$REPLY_VAL"
+}
+
+ask_secret_set() {  # ask_secret_set KEY "Prompt" [optional]
+    ask_secret "$2" "$1" "${3:-}"
+    if [ -z "$REPLY_VAL" ]; then
+        if [ "${3:-}" == "optional" ]; then return 0; fi
+        echo "  ❌ $1 හිස් වෙන්න බෑ."; exit 1
+    fi
+    set_env "$1" "$REPLY_VAL"
+}
+
+ask_valid() {  # ask_valid KEY "Prompt" REGEX "Error" [optional]
+    local key="$1" prompt="$2" rx="$3" err="$4" opt="${5:-}" tries=0
+    while :; do
+        ask "$prompt" "$key" "$opt"
+        if [ -z "$REPLY_VAL" ]; then
+            if [ "$opt" == "optional" ]; then return 0; fi
+            echo "  ❌ $key හිස් වෙන්න බෑ."; exit 1
+        fi
+        if [[ "$REPLY_VAL" =~ $rx ]]; then set_env "$key" "$REPLY_VAL"; return 0; fi
+        echo "  ❌ $err"
+        tries=$((tries + 1))
+        if [ "$tries" -ge 3 ]; then exit 1; fi
+    done
+}
+
+ask_flag() {  # ask_flag KEY "Prompt" DEFAULT(0/1)
+    local key="$1" prompt="$2" def="$3" cur
+    cur="$(get_env "$key")"; cur="${cur:-$def}"
+    read -r -p "  $prompt [$cur]: " REPLY_VAL || REPLY_VAL=""
+    REPLY_VAL="${REPLY_VAL:-$cur}"
+    case "$REPLY_VAL" in
+        1|true|yes|on) REPLY_VAL=1 ;;
+        0|false|no|off) REPLY_VAL=0 ;;
+        *) echo "  ❌ 0 හෝ 1 දෙන්න."; exit 1 ;;
+    esac
+    set_env "$key" "$REPLY_VAL"
+}
+
+# .env.example එකේ තියෙන හැම key එකක්ම .env එකේ තියෙනවද (value එක හිස් වුණත් ok)
+ensure_env_keys() {
+    local example="" k
+    for example in "$WORK_DIR/.env.example" "$SCRIPT_DIR/.env.example"; do
+        [ -f "$example" ] && break
+        example=""
+    done
+    [ -n "$example" ] || return 0
+    while IFS='=' read -r k _; do
+        case "$k" in ''|\#*) continue ;; esac
+        if ! grep -qE "^${k}=" "$ENV_FILE"; then
+            echo "  ⚠ .env හි $k නෑ (empty value එකක් හරි දාන්න)"
+        fi
+    done < "$example"
+}
+
+ensure_swap() {   # RAM අඩු VPS එකක pip compile වෙද්දී OOM වෙලා SSH කඩන එක නවත්තනවා
+    local mem swap
+    mem=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+    swap=$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo)
+    if [ "$mem" -lt 900 ] && [ "$swap" -lt 512 ] && [ ! -f /swapfile-vnet ]; then
+        echo "  ⚠ RAM ${mem}MB විතරයි. OOM එකෙන් බේරෙන්න 1GB swap හදනවා..."
+        fallocate -l 1G /swapfile-vnet 2>/dev/null || dd if=/dev/zero of=/swapfile-vnet bs=1M count=1024 status=none
+        chmod 600 /swapfile-vnet; mkswap /swapfile-vnet >/dev/null; swapon /swapfile-vnet
+        grep -q '/swapfile-vnet' /etc/fstab || echo '/swapfile-vnet none swap sw 0 0' >> /etc/fstab
+    fi
+    return 0
+}
+
+# CDN hostname එක site domain එකේ ඇතුළේ නම් (cdn.mov.vnet.store) Cloudflare Free Universal SSL (*.vnet.store)
+# cover කරන්නේ නෑ -> TLS fail වෙලා player එක Telegram එකට fallback වෙනවා. cdn.vnet.store වගේ එකක් යෝජනා කරනවා.
+check_cdn_host() {
+    local base host dom parent ans
+    base="$(get_env CDN_BASE_URL)"
+    [ -n "$base" ] || return 0
+    host="${base#*://}"; host="${host%%/*}"
+    dom="$(get_env DOMAIN)"
+    if [ -n "$dom" ] && [[ "$dom" == *.*.* ]] && [[ "$host" == *".$dom" ]]; then
+        parent="${dom#*.}"
+        echo "  ⚠ $host කියන්නේ level දෙකක් ගැඹුරු hostname එකක්. Cloudflare Free SSL එක (*.$parent) ඒක cover කරන්නේ නෑ."
+        read -r -p "  → https://cdn.$parent පාවිච්චි කරන්නද? (Y/n): " ans || ans="y"
+        if [[ ! "$ans" =~ ^[Nn] ]]; then
+            set_env CDN_BASE_URL "https://cdn.$parent"
+            CDN_ENV_CHANGED=1
+            echo "  ✅ CDN_BASE_URL = https://cdn.$parent"
+        fi
+    fi
+    return 0
+}
+
+configure_env() {
+    echo ""
+    echo "── Telegram Bot & API ────────────────────────────"
+    mkdir -p "$WORK_DIR"
+    [ -f "$ENV_FILE" ] || : > "$ENV_FILE"
+    normalize_env
+    chmod 600 "$ENV_FILE"
+    echo "  ℹ️ Enter = දැනට තියෙන value එක තියාගන්නවා. Secrets type කරද්දී screen එකේ පේන්නේ නෑ."
+
+    ask_valid API_ID "API_ID (my.telegram.org)" '^[0-9]+$' "API_ID අංකයක් වෙන්න ඕනේ."
+    ask_secret_set API_HASH "API_HASH"
+    ask_secret_set BOT_TOKEN "BOT_TOKEN"
+    ask_valid ADMIN_ID "ADMIN_ID (Your Telegram User ID)" '^[0-9]+$' "ADMIN_ID අංකයක් වෙන්න ඕනේ."
+    ask_valid DB_CHANNEL_ID_1 "DB_CHANNEL_ID_1 (-100...)" '^-100[0-9]+$' "DB_CHANNEL_ID_1 '-100' එකෙන් පටන් ගන්න ඕනේ."
+    ask_valid TMDB_API_KEY "TMDB_API_KEY" '^[A-Za-z0-9]+$' "TMDB key එකේ අකුරු/අංක විතරයි."
+
+    local cur_dom V_DOMAIN
+    cur_dom="$(get_env DOMAIN)"
+    read -r -p "  Domain [${cur_dom:-$DEFAULT_DOMAIN}]: " V_DOMAIN || V_DOMAIN=""
+    V_DOMAIN="${V_DOMAIN:-${cur_dom:-$DEFAULT_DOMAIN}}"
+    if ! [[ "$V_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then echo "  ❌ Domain එක වැරදියි."; exit 1; fi
+    set_env DOMAIN "$V_DOMAIN"
+
+    ask_valid PORT "PORT (internal uvicorn, default $APP_PORT)" '^[0-9]{2,5}$' "PORT අංකයක් වෙන්න ඕනේ."
+    local cur_pub; cur_pub="$(get_env PUBLIC_BASE_URL)"
+    read -r -p "  PUBLIC_BASE_URL [${cur_pub:-https://$V_DOMAIN}]: " REPLY_VAL || REPLY_VAL=""
+    REPLY_VAL="${REPLY_VAL:-${cur_pub:-https://$V_DOMAIN}}"
+    set_env PUBLIC_BASE_URL "${REPLY_VAL%/}"
+
+    echo ""
+    echo "── Backblaze B2 + Cloudflare CDN (optional) ──────"
+    ask_set B2_ENDPOINT "B2_ENDPOINT (https://s3.us-east-005.backblazeb2.com)" optional
+    ask_set B2_KEY_ID "B2_KEY_ID" optional
+    ask_secret_set B2_APP_KEY "B2_APP_KEY" optional
+    ask_set B2_BUCKET "B2_BUCKET" optional
+    ask_set CDN_BASE_URL "CDN_BASE_URL (https://cdn.vnet.store)" optional
+    ask_valid B2_LIMIT_GB "B2_LIMIT_GB (hot-tier cap in GB)" '^[0-9]+([.][0-9]+)?$' "B2_LIMIT_GB අංකයක් වෙන්න ඕනේ." optional
+    check_cdn_host
+
+    # endpoint URLs normalize: https:// + trailing slash නැතුව
+    local v
+    v="$(get_env B2_ENDPOINT)"
+    if [ -n "$v" ]; then v="${v#http://}"; v="${v#https://}"; set_env B2_ENDPOINT "https://${v%%/}"; fi
+    v="$(get_env CDN_BASE_URL)"
+    if [ -n "$v" ]; then v="${v#http://}"; v="${v#https://}"; set_env CDN_BASE_URL "https://${v%%/}"; fi
+
+    echo ""
+    echo "── Turnstile + Telegram downloads ────────────────"
+    ask_set TURNSTILE_SITEKEY "TURNSTILE_SITEKEY" optional
+    ask_secret_set TURNSTILE_SECRET "TURNSTILE_SECRET" optional
+    ask_valid TG_DL_PER_HOUR "TG_DL_PER_HOUR" '^[0-9]+$' "අංකයක් දෙන්න." optional
+    ask_valid TG_DL_TICKET_TTL "TG_DL_TICKET_TTL (seconds)" '^[0-9]+$' "අංකයක් දෙන්න." optional
+
+    echo ""
+    echo "── Controls dashboard + Earn ─────────────────────"
+    ask_secret_set CONTROLS_PASSWORD "CONTROLS_PASSWORD (Enter = dashboard disabled)" optional
+    ask_flag CONTROLS_2FA "CONTROLS_2FA (1 = DM code to ADMIN_ID)" 0
+    ask_valid EARN_API_TIMEOUT "EARN_API_TIMEOUT (seconds)" '^[0-9]+([.][0-9]+)?$' "අංකයක් දෙන්න." optional
+    ask_valid EARN_CACHE_TTL "EARN_CACHE_TTL (seconds)" '^[0-9]+$' "අංකයක් දෙන්න." optional
+
+    echo ""
+    echo "── Worker flags ──────────────────────────────────"
+    ask_flag CF_WORKER_ROUTES "CF_WORKER_ROUTES (1 = custom domain route, 0 = workers.dev)" 1
+    ask_flag WORKER_MEDIA "WORKER_MEDIA (1 = Worker /d + /hls routes)" 0
+
+    # skipped / old .env keys -> safe defaults
+    set_default PORT "$APP_PORT"
+    set_default PUBLIC_BASE_URL "https://$V_DOMAIN"
+    set_default B2_LIMIT_GB "9.5"
+    set_default TG_DL_PER_HOUR "3"
+    set_default TG_DL_TICKET_TTL "3600"
+    set_default CONTROLS_2FA "0"
+    set_default EARN_API_TIMEOUT "4.5"
+    set_default EARN_CACHE_TTL "64800"
+    set_default CF_WORKER_ROUTES "1"
+    set_default WORKER_MEDIA "0"
+    if [ -z "$(get_env STREAM_SECRET)" ]; then
+        set_env STREAM_SECRET "$(openssl rand -hex 32)"
+        echo "  🔑 STREAM_SECRET auto-generated."
+    fi
+    normalize_env
+    chmod 600 "$ENV_FILE"
+    ensure_env_keys
+    echo "  ✅ .env saved ($ENV_FILE, mode 600)."
+}
+
+# .env එක prompt නැතුව fill කරනවා (Safe Update / Full Reinstall)
+load_env_defaults() {
+    [ -f "$ENV_FILE" ] || return 0
+    normalize_env
+    echo "  ℹ️ Existing .env found - values තියාගෙන missing defaults පිරවුවා."
+    set_default PORT "$APP_PORT"
+    set_default DOMAIN "$DEFAULT_DOMAIN"
+    set_default PUBLIC_BASE_URL "https://$(get_env DOMAIN)"
+    set_default B2_LIMIT_GB "9.5"
+    set_default TG_DL_PER_HOUR "3"
+    set_default TG_DL_TICKET_TTL "3600"
+    set_default CONTROLS_2FA "0"
+    set_default EARN_API_TIMEOUT "4.5"
+    set_default EARN_CACHE_TTL "64800"
+    set_default CF_WORKER_ROUTES "1"
+    set_default WORKER_MEDIA "0"
+    if [ -z "$(get_env STREAM_SECRET)" ]; then
+        set_env STREAM_SECRET "$(openssl rand -hex 32)"
+        echo "  🔑 STREAM_SECRET auto-generated."
+    fi
+    check_cdn_host
+    ensure_env_keys
+    return 0
+}
+
+# stream_bot.py වල links හැදෙන්නේ https://DOMAIN:PORT (=8080) විදියට. Nginx හරහා port නැතුව යන නිසා
+# ':PORT' කොටස අයින් කරනවා (release එක update වෙන හැම වතාවකම ආයෙ apply වෙනවා).
+patch_bot() {
+    local f="$WORK_DIR/stream_bot.py"
+    [ -f "$f" ] || return 0
+    if grep -q 'https://{DOMAIN}:{PORT}' "$f"; then
+        sed -i 's|https://{DOMAIN}:{PORT}|https://{DOMAIN}|g' "$f"
+        echo "  ✅ stream_bot.py patched (links -> https://$(get_env DOMAIN), port නැතුව)"
+    else
+        echo "  ℹ️ stream_bot.py links patch අවශ්‍ය නෑ."
+    fi
+    # uvicorn localhost එකට විතරක් bind කරනවා -> http://IP:8080 පිටින් කෙළින්ම යන්න බෑ, nginx හරහා විතරයි
+    if grep -q 'uvicorn.run(app, host="0.0.0.0"' "$f"; then
+        sed -i 's|uvicorn.run(app, host="0.0.0.0"|uvicorn.run(app, host="127.0.0.1"|' "$f"
+        echo "  ✅ stream_bot.py patched (uvicorn -> 127.0.0.1:$APP_PORT)"
+    fi
+    return 0
+}
+
+# release එකේ තියෙන්නම ඕනේ files. rsync --delete එකට කලින් missing ඒවා fallback එකෙන් දානවා.
+ensure_release_files() {   # $1 = release dir
+    local dir="$1" f
+    for f in stream_bot.py controls.py tiered_storage.py worker_media.py cdn_worker.js sw.js; do
+        [ -f "$dir/$f" ] && continue
+        if [ -f "$SCRIPT_DIR/$f" ]; then
+            cp -f "$SCRIPT_DIR/$f" "$dir/$f"; echo "  ➕ $f (install.sh folder එකෙන්)"
+        elif [ -f "$PREV_DIR/$f" ]; then
+            cp -f "$PREV_DIR/$f" "$dir/$f"; echo "  ➕ $f (පරණ release එකෙන්)"
+        else
+            echo "  ❌ $f නෑ (release එකේ හෝ install.sh ළඟ දාන්න)."; return 1
+        fi
+    done
+    for f in templates static tests; do
+        if [ ! -e "$dir/$f" ]; then
+            if [ -e "$SCRIPT_DIR/$f" ]; then
+                cp -a "$SCRIPT_DIR/$f" "$dir/$f"; echo "  ➕ $f/ (install.sh folder එකෙන්)"
+            else
+                echo "  ❌ $f නෑ (release එකේ හෝ install.sh ළඟ දාන්න)."; return 1
+            fi
+        fi
+    done
+    [ -f "$dir/templates/player.html" ] || { echo "  ❌ templates/player.html නෑ."; return 1; }
+    return 0
+}
+
+fix_permissions() {
+    id "$RUN_USER" >/dev/null 2>&1 || useradd --system --home-dir "$WORK_DIR" --shell /usr/sbin/nologin "$RUN_USER"
+    mkdir -p "$WORK_DIR/subs" "$WORK_DIR/templates" "$BACKUP_DIR"
+    chown -R "$RUN_USER:$RUN_USER" "$WORK_DIR"
+    find "$WORK_DIR" -path "$WORK_DIR/venv" -prune -o -type d -exec chmod 755 {} +
+    chmod 700 "$BACKUP_DIR"
+    chmod -R go-rwx "$BACKUP_DIR" 2>/dev/null || true
+    if [ -f "$ENV_FILE" ]; then chmod 600 "$ENV_FILE"; fi
+    # SQLite වලට file එක විතරක් නෙවෙයි, folder එකත් writable වෙන්න ඕනේ
+    for f in "$WORK_DIR"/links.db*; do if [ -e "$f" ]; then chmod 660 "$f"; fi; done
+    return 0
+}
+
+fetch_files() {
+    STAGE="$(mktemp -d /tmp/vnet-stage.XXXXXX)"
+    local auth=()
+    if [ -n "$GITHUB_TOKEN" ]; then auth=(-H "Authorization: Bearer $GITHUB_TOKEN"); fi
+
+    echo "  → GitHub: $GITHUB_REPO (latest release)"
+    local http
+    http=$(curl -sS -o "$STAGE/release.json" -w '%{http_code}' --retry 3 --max-time 30 \
+        -H "Accept: application/vnd.github+json" "${auth[@]}" \
+        "https://api.github.com/repos/$GITHUB_REPO/releases/latest") || { echo "  ❌ GitHub එකට connect වෙන්න බෑ."; exit 1; }
+    case "$http" in
+        200) ;;
+        404) echo "  ❌ Published release එකක් නෑ (repo private නම් GITHUB_TOKEN=... දෙන්න)."
+             echo "     GitHub -> Releases -> Draft a new release කරලා ආයෙ run කරන්න."; exit 1 ;;
+        403|429) echo "  ❌ GitHub API rate limit. GITHUB_TOKEN=... දාලා ආයෙ try කරන්න."; exit 1 ;;
+        *) echo "  ❌ GitHub API HTTP $http"; exit 1 ;;
+    esac
+
+    REL_TAG="$(jq -r '.tag_name' "$STAGE/release.json")"
+    local asset_api zip_url
+    asset_api="$(jq -r --arg n "$ASSET_NAME" '[.assets[]? | select(.name==$n)][0].url // empty' "$STAGE/release.json")"
+    zip_url="$(jq -r '.zipball_url' "$STAGE/release.json")"
+    echo "  → Release: $REL_TAG (දැනට: $(cat "$WORK_DIR/.release_tag" 2>/dev/null || echo none))"
+
+    if [ -n "$asset_api" ]; then
+        echo "  → Downloading asset $ASSET_NAME"
+        curl -fL --retry 3 --max-time 600 -H "Accept: application/octet-stream" "${auth[@]}" -o "$STAGE/release.zip" "$asset_api"
+    else
+        echo "  → '$ASSET_NAME' asset එක නෑ. Source zip එක download කරනවා."
+        curl -fL --retry 3 --max-time 600 -H "Accept: application/vnd.github+json" "${auth[@]}" -o "$STAGE/release.zip" "$zip_url"
+    fi
+    unzip -tq "$STAGE/release.zip" >/dev/null || { echo "  ❌ Zip එක corrupt."; exit 1; }
+    mkdir -p "$STAGE/src"
+    unzip -q "$STAGE/release.zip" -d "$STAGE/src"
+    SRC="$STAGE/src"
+    local top; top="$(find "$SRC" -mindepth 1 -maxdepth 1)"
+    if [ "$(echo "$top" | wc -l)" -eq 1 ] && [ -d "$top" ]; then SRC="$top"; fi   # GitHub zipball wrapper folder
+
+    [ -f "$SRC/stream_bot.py" ] || { echo "  ❌ stream_bot.py release එකේ නෑ."; exit 1; }
+    # zip එකේ player.html root එකේ නම් templates/ එකට දානවා
+    if [ -f "$SRC/player.html" ] && [ ! -f "$SRC/templates/player.html" ]; then
+        mkdir -p "$SRC/templates"; mv -f "$SRC/player.html" "$SRC/templates/player.html"
+    fi
+    ensure_release_files "$SRC" || exit 1
+
+    # CRLF -> LF විතරයි *.py files වලට. sw.js CRLF එකේම තියෙන්න ඕනේ (PWA cache busting),
+    # templates/player.html එක browser එකට CRLF වුණත් ok - ඒක අල්ලන්නේ නෑ.
+    find "$SRC" -maxdepth 1 -name '*.py' -print0 | xargs -0 -r sed -i 's/\r$//'
+    if ! crlf_ok "$SRC/sw.js"; then
+        local fixed=0 f
+        for f in "$SCRIPT_DIR/sw.js" "$PREV_DIR/sw.js"; do
+            if [ -f "$f" ] && crlf_ok "$f"; then
+                cp -f "$f" "$SRC/sw.js"; fixed=1
+                echo "  ⚠ release sw.js CRLF නෑ - $f එකෙන් restore කළා."
+                break
+            fi
+        done
+        if [ "$fixed" -eq 0 ]; then
+            echo "  ❌ sw.js CRLF guard fail - release එකේ sw.js එකට CRLF line endings නෑ."; exit 1
+        fi
+    fi
+    echo "  ✅ Release ready ($REL_TAG)."
+    return 0
+}
+
+install_python() {   # $1 = venv dir (default: $WORK_DIR/venv)
+    local vd="${1:-$WORK_DIR/venv}" py pair mod pkg
+    mkdir -p "$WORK_DIR"
+    [ -x "$vd/bin/python" ] || python3 -m venv "$vd"
+    py="$vd/bin/python"
+    "$py" -m pip install -q --upgrade pip wheel
+    if [ -f "$SRC/requirements.txt" ]; then
+        nice -n 10 "$py" -m pip install -q --no-cache-dir -r "$SRC/requirements.txt"
+    else
+        echo "  ⚠ requirements.txt නෑ - default package list එක පාවිච්චි කරනවා."
+        nice -n 10 "$py" -m pip install -q --no-cache-dir \
+            fastapi "uvicorn[standard]" jinja2 requests pyTelegramBotAPI \
+            pyrogram tgcrypto-pyrofork python-dotenv boto3 yt-dlp httpx
+    fi
+
+    # requirements.txt එකේ මඟ හැරුණු packages තිබුණොත් එකින් එක install කරනවා
+    for pair in fastapi:fastapi uvicorn:uvicorn jinja2:jinja2 requests:requests \
+                telebot:pyTelegramBotAPI pyrogram:pyrogram tgcrypto:tgcrypto-pyrofork \
+                dotenv:python-dotenv boto3:boto3 yt_dlp:yt-dlp httpx:httpx; do
+        mod="${pair%%:*}"; pkg="${pair#*:}"
+        if ! "$py" -c "import $mod" >/dev/null 2>&1; then
+            echo "  → $pkg install කරනවා (missing import: $mod)"
+            nice -n 10 "$py" -m pip install -q --no-cache-dir "$pkg" || true
+        fi
+    done
+
+    # yt-dlp හැම install එකකදීම update කරනවා (sites නිතර වෙනස් වෙනවා)
+    nice -n 10 "$py" -m pip install -q --no-cache-dir --upgrade yt-dlp || true
+
+    "$py" -m py_compile "$SRC/stream_bot.py" "$SRC/controls.py" "$SRC/tiered_storage.py" "$SRC/worker_media.py" \
+        || { echo "  ❌ Python syntax error - live site එක අල්ලන්නේ නෑ."; exit 1; }
+
+    if ( cd "$SRC" && "$py" -c 'import tiered_storage, worker_media, controls' >/dev/null 2>&1 ); then
+        APP_IMPORTS_OK=1
+        echo "  ✅ App modules import වෙනවා (tiered_storage / worker_media / controls)."
+    else
+        APP_IMPORTS_OK=0
+        echo "  ⚠ App module import check fail:"
+        ( cd "$SRC" && "$py" -c 'import tiered_storage, worker_media, controls' ) 2>&1 | tail -n 8 || true
+    fi
+    echo "  ✅ Python packages ready ($vd)."
+}
+
+app_healthy() {
+    local code
+    for _ in $(seq 1 90); do
+        if systemctl is-active --quiet "$SERVICE_NAME"; then
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$APP_PORT/" || true)"
+            if [ -n "$code" ] && [ "$code" != "000" ]; then return 0; fi
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+# sw.js CRLF guard: හැම \n එකක්ම \r\n එකක් වෙන්න ඕනේ (සහ file එකේ line endings තියෙන්න ඕනේ).
+crlf_ok() {   # $1 = file
+    local f="$1" lf crlf
+    [ -f "$f" ] || return 1
+    lf="$(tr -cd '\n' < "$f" | wc -c | tr -d '[:space:]')"
+    crlf="$(tr -cd '\r' < "$f" | wc -c | tr -d '[:space:]')"
+    [ "$lf" -gt 10 ] && [ "$lf" -eq "$crlf" ]
+}
+
+run_tests() {   # $1 = source dir, $2 = python binary
+    local dir="$1" py="$2" log tmp_env=0
+    if [ "${SKIP_TESTS:-0}" == "1" ]; then echo "  ⏭ Tests skipped (SKIP_TESTS=1)."; return 0; fi
+    [ -d "$dir/tests" ] || { echo "  ⚠ tests/ නෑ - test gate skip."; return 0; }
+    mkdir -p "$BACKUP_DIR"
+    log="$BACKUP_DIR/tests-$TS.log"
+    # tests වලට valid-format .env එකක් ඕනේ (TeleBot token validate කරනවා). Real secrets දාන්නේ නෑ.
+    if [ ! -f "$dir/.env" ]; then
+        cat > "$dir/.env" <<'EOF'
+API_ID=123456
+API_HASH=0123456789abcdef0123456789abcdef
+BOT_TOKEN=123456789:AAHtest_token_for_unittests_onlyxxx
+ADMIN_ID=100000001
+DB_CHANNEL_ID_1=-1001234567890
+STREAM_SECRET=test-secret
+DOMAIN=example.com
+PORT=8080
+PUBLIC_BASE_URL=https://example.com
+EOF
+        chmod 600 "$dir/.env"
+        tmp_env=1
+    fi
+    echo "  → Running test suite (log: $log)"
+    local rc=0
+    ( cd "$dir" && "$py" -m unittest discover -s tests -v ) >"$log" 2>&1 || rc=$?
+    if [ "$tmp_env" -eq 1 ]; then rm -f "$dir/.env"; fi
+    if [ "$rc" -eq 0 ]; then
+        echo "  ✅ Tests passed ($(grep -cE '\.\.\. ok$' "$log" 2>/dev/null || echo '?') checks)."
+        return 0
+    fi
+    tail -n 40 "$log" >&2 || true
+    echo "  ❌ Tests fail. Live site එකට අලුත් code යවන්නේ නෑ (SKIP_TESTS=1 එකෙන් bypass)."
+    return 1
+}
+
+# .env / links.db / subs / sessions -> backups/full-$TS (last 3 keep)
+backup_state() {
+    local dir="$BACKUP_DIR/full-$TS" f
+    mkdir -p "$dir"
+    chmod 700 "$BACKUP_DIR" "$dir"
+    if [ -f "$WORK_DIR/links.db" ]; then
+        sqlite3 "$WORK_DIR/links.db" ".backup '$dir/links.db'" || cp -f "$WORK_DIR/links.db" "$dir/links.db"
+    fi
+    if [ -f "$ENV_FILE" ]; then cp -p "$ENV_FILE" "$dir/.env"; fi
+    if [ -d "$WORK_DIR/subs" ]; then cp -a "$WORK_DIR/subs" "$dir/subs"; fi
+    for f in "$WORK_DIR"/*.session*; do
+        if [ -e "$f" ]; then cp -p "$f" "$dir/"; fi
+    done
+    chmod -R go-rwx "$dir" 2>/dev/null || true
+    echo "  💾 State backup: $dir"
+    # shellcheck disable=SC2012
+    ls -1dt "$BACKUP_DIR"/full-* 2>/dev/null | tail -n +4 | xargs -r rm -rf
+    return 0
+}
+
+swap_venv() {   # $1 = new venv dir -> venv swap (previous = venv.old-$TS)
+    local new="$1" f
+    [ -d "$new" ] || { echo "  ❌ New venv නෑ: $new"; return 1; }
+    VENV_OLD="$WORK_DIR/venv.old-$TS"
+    if [ -d "$WORK_DIR/venv" ]; then mv "$WORK_DIR/venv" "$VENV_OLD"; fi
+    mv "$new" "$WORK_DIR/venv"
+    VENV_SWAPPED=1
+    # console scripts (yt-dlp, uvicorn ...) තාම venv.new-* path එකට shebang කරලා තියෙනවා -> repoint
+    while IFS= read -r f; do
+        sed -i "s|$new|$WORK_DIR/venv|g" "$f"
+    done < <(grep -rlI -- "$new" "$WORK_DIR/venv/bin" 2>/dev/null || true)
+    echo "  ✅ venv swapped (previous: $VENV_OLD)"
+    return 0
+}
+
+rollback() {
+    trap - ERR
+    echo "  ⚠ Rolling back to previous release..."
+    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    if [ "$VENV_SWAPPED" -eq 1 ] && [ -d "$VENV_OLD" ]; then
+        rm -rf "$WORK_DIR/venv.bad-$TS"
+        if [ -d "$WORK_DIR/venv" ]; then mv "$WORK_DIR/venv" "$WORK_DIR/venv.bad-$TS"; fi
+        mv "$VENV_OLD" "$WORK_DIR/venv"
+        VENV_SWAPPED=0
+        echo "  ⚠ පරණ venv එක restore කළා."
+    fi
+    if [ -d "$PREV_DIR" ]; then
+        rsync -a --delete "${RSYNC_EXCL[@]}" "$PREV_DIR"/ "$WORK_DIR"/
+        fix_permissions
+        systemctl start "$SERVICE_NAME" || true
+        echo "  ⚠ පරණ code එක restore කළා. DB backup: ${DB_SNAPSHOT:-none}"
+    fi
+}
+on_err() {
+    echo "❌ Failed at line $1" >&2
+    if [ "$SWAPPED" -eq 1 ]; then SWAPPED=0; rollback; fi
+}
+trap 'on_err $LINENO' ERR
+
+apply_files() {
+    echo "  → Stopping $SERVICE_NAME"
+    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    mkdir -p "$BACKUP_DIR"
+    DB_SNAPSHOT=""
+    if [ -f "$WORK_DIR/links.db" ]; then
+        DB_SNAPSHOT="$BACKUP_DIR/links-$TS.db"
+        if ! sqlite3 "$WORK_DIR/links.db" ".backup '$DB_SNAPSHOT'" 2>/dev/null; then
+            cp -f "$WORK_DIR/links.db" "$DB_SNAPSHOT" || echo "  ⚠ DB snapshot fail (rsync DB එක අල්ලන්නේ නෑ)."
+        fi
+        echo "  💾 DB backup: $DB_SNAPSHOT"
+        # shellcheck disable=SC2012
+        ls -1t "$BACKUP_DIR"/links-*.db 2>/dev/null | tail -n +8 | xargs -r rm -f
+    fi
+    mkdir -p "$PREV_DIR"
+    rsync -a --delete "${RSYNC_EXCL[@]}" "$WORK_DIR"/ "$PREV_DIR"/
+    SWAPPED=1
+    rsync -a --delete "${RSYNC_EXCL[@]}" "$SRC"/ "$WORK_DIR"/
+    echo "$REL_TAG" > "$WORK_DIR/.release_tag"
+    patch_bot
+    if ! crlf_ok "$WORK_DIR/sw.js"; then
+        echo "  ❌ Synced sw.js CRLF guard fail - rollback."; return 1
+    fi
+    fix_permissions
+    echo "  ✅ Files synced ($REL_TAG)."
+}
+
+write_service() {
+    cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOF
+[Unit]
+Description=VNET Movies - FastAPI + Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$RUN_USER
+Group=$RUN_USER
+WorkingDirectory=$WORK_DIR
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=$WORK_DIR/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=$WORK_DIR
+ExecStart=$WORK_DIR/venv/bin/python stream_bot.py
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+}
+
+write_proxy_snippet() {
+    mkdir -p /etc/nginx/snippets
+    cat > "$SNIPPET" <<EOF
+proxy_pass         http://127.0.0.1:$APP_PORT;
+proxy_http_version 1.1;
+proxy_set_header   Host \$host;
+proxy_set_header   X-Real-IP \$remote_addr;
+proxy_set_header   X-Forwarded-For \$proxy_add_x_forwarded_for;
+proxy_set_header   X-Forwarded-Proto \$scheme;
+proxy_set_header   X-Forwarded-Host \$host;
+proxy_set_header   Connection "";
+
+# Video streaming (Range requests ඒ විදියටම යනවා, disk buffer නෑ)
+proxy_buffering off;
+proxy_request_buffering off;
+proxy_read_timeout 3600s;
+proxy_send_timeout 3600s;
+EOF
+}
+
+write_nginx_http() {   # $1 domain  - cert එක ගන්නකම් HTTP :80 එකෙන්ම site එක වැඩ කරනවා
+    cat > "$SITE_FILE" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $1;
+    server_tokens off;
+    client_max_body_size 50M;
+
+    location / {
+        include snippets/vnet-proxy.conf;
+    }
+}
+EOF
+}
+
+write_nginx_ssl() {    # $1 domain  $2 cert  $3 key
+    cat > "$SITE_FILE" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $1;
+    server_tokens off;
+    return 301 https://$1\$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name $1;
+    server_tokens off;
+    client_max_body_size 50M;
+
+    ssl_certificate     $2;
+    ssl_certificate_key $3;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:vnet_ssl:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+    add_header Strict-Transport-Security "max-age=15552000" always;
+
+    location / {
+        include snippets/vnet-proxy.conf;
+    }
+}
+EOF
+}
+
+nginx_apply() {   # test -> reload. fail වුණොත් පරණ config එක restore කරනවා
+    if nginx -t >/tmp/vnet-nginx-test.log 2>&1; then
+        systemctl enable nginx >/dev/null 2>&1
+        systemctl reload-or-restart nginx
+    else
+        cat /tmp/vnet-nginx-test.log >&2
+        if [ -f "$SITE_FILE.bak" ]; then cp -f "$SITE_FILE.bak" "$SITE_FILE"; fi
+        echo "❌ nginx config test fail වුණා."; exit 1
+    fi
+}
+
+setup_firewall() {
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        local sp; sp="$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}')"
+        ufw allow "${sp:-22}/tcp" >/dev/null || true       # SSH කවදාවත් වහන්නේ නෑ
+        ufw allow 'Nginx Full' >/dev/null || true
+        ufw deny "$APP_PORT/tcp" >/dev/null || true
+        ufw delete allow 8443/tcp >/dev/null 2>&1 || true   # පරණ :8443 setup එක
+        echo "  ✅ ufw: 80/443 open, $APP_PORT closed (nginx localhost හරහා යනවා)."
+    else
+        echo "  ℹ️ ufw active නෑ. uvicorn 127.0.0.1 එකට bind වෙන නිසා $APP_PORT පිටින් නෑ."
+        echo "     Linode Cloud Firewall තියෙනවා නම් 80/443 inbound allow කරන්න."
+    fi
+}
+
+OLD_CERT=""; OLD_KEY=""
+
+preflight_ports() {   # 443 වල වෙන service එකක් (xray ආදී) ඉන්නවා නම් නවත්තනවා
+    local owner
+    owner="$(ss -tlnpH 'sport = :443' 2>/dev/null | grep -v '"nginx"' || true)"
+    if [ -n "$owner" ]; then
+        echo "❌ Port 443 දැනටමත් වෙන program එකක් පාවිච්චි කරනවා:" >&2
+        echo "$owner" >&2
+        echo "   ඒක නවත්තන්න (උදා: systemctl disable --now xray) ඊට පස්සේ ආයෙ run කරන්න." >&2
+        exit 1
+    fi
+}
+
+adopt_old_nginx() {   # පරණ :8443 nginx sites අයින් කරලා, ඒවායේ cert එක ගන්නවා
+    local f hit=0 bdir="/root/nginx-old-$TS"
+    for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+        [ -e "$f" ] || continue
+        [ "$(basename "$f")" == "$SERVICE_NAME" ] && continue
+        grep -Eq 'listen[^;]*:?8443' "$f" || continue
+        hit=1
+        mkdir -p "$bdir"
+        local real; real="$(readlink -f "$f")"
+        local c k
+        c="$(grep -E '^\s*ssl_certificate\s' "$real" | head -n1 | awk '{print $2}' | tr -d ';')"
+        k="$(grep -E '^\s*ssl_certificate_key\s' "$real" | head -n1 | awk '{print $2}' | tr -d ';')"
+        if [ -z "$OLD_CERT" ] && [ -f "$c" ] && [ -f "$k" ] \
+           && openssl x509 -in "$c" -noout -subject 2>/dev/null | grep -q "$DOMAIN_VAL"; then
+            OLD_CERT="$c"; OLD_KEY="$k"
+        fi
+        cp -a "$real" "$bdir/"
+        rm -f "$f"
+        echo "  🧹 පරණ :8443 nginx config අයින් කළා: $f (backup: $bdir)"
+    done
+    [ "$hit" -eq 1 ] || echo "  ℹ️ පරණ :8443 nginx config නෑ."
+    return 0
+}
+
+setup_nginx_ssl() {
+    local DOMAIN_VAL="$1"
+    preflight_ports
+    adopt_old_nginx
+    local LE_DIR="/etc/letsencrypt/live/$DOMAIN_VAL"
+    local SS_DIR="/etc/ssl/vnet"
+    local email_args=(--register-unsafely-without-email)
+
+    if [ -n "${CERTBOT_EMAIL:-}" ]; then
+        email_args=(--email "$CERTBOT_EMAIL")
+    elif [ ! -f "$LE_DIR/fullchain.pem" ]; then
+        read -r -p "  Let's Encrypt email (expiry notices) (Enter = skip): " LE_EMAIL
+        if [ -n "$LE_EMAIL" ]; then email_args=(--email "$LE_EMAIL"); fi
+    fi
+
+    if [ -f "$SITE_FILE" ]; then cp -f "$SITE_FILE" "$SITE_FILE.bak"; fi
+    write_proxy_snippet
+    ln -sf "$SITE_FILE" /etc/nginx/sites-enabled/${SERVICE_NAME}
+    rm -f /etc/nginx/sites-enabled/default
+
+    # Step 1: HTTP :80 (site එක + certbot challenge)
+    write_nginx_http "$DOMAIN_VAL"
+    nginx_apply
+
+    # DNS check (Cloudflare proxy නම් වෙනස් IP එකක් එන එක සාමාන්‍යයි)
+    local dns_ips my_ip
+    dns_ips="$(dig +short A "$DOMAIN_VAL" | tr '\n' ' ')"
+    my_ip="$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
+    if [ -z "$dns_ips" ]; then
+        echo "  ⚠ $DOMAIN_VAL සඳහා A record එකක් නෑ - Let's Encrypt fail වෙයි."
+    elif [ -n "$my_ip" ] && [[ "$dns_ips" != *"$my_ip"* ]]; then
+        echo "  ℹ️ DNS -> $dns_ips | server -> $my_ip (Cloudflare proxy නම් ok)"
+    fi
+
+    # Step 2: cert. LE cert එක තියෙනවා නම් / ඒක නැතුව පරණ nginx cert එක තියෙනවා නම් ඒක පාවිච්චි කරනවා.
+    if [ ! -f "$LE_DIR/fullchain.pem" ] && [ -n "$OLD_CERT" ]; then
+        echo "  ✅ පරණ cert එකම පාවිච්චි කරනවා: $OLD_CERT"
+        write_nginx_ssl "$DOMAIN_VAL" "$OLD_CERT" "$OLD_KEY"
+    elif certbot certonly --nginx -d "$DOMAIN_VAL" --non-interactive --agree-tos \
+            --keep-until-expiring "${email_args[@]}" --deploy-hook "systemctl reload nginx"; then
+        echo "  ✅ Let's Encrypt certificate ready."
+        write_nginx_ssl "$DOMAIN_VAL" "$LE_DIR/fullchain.pem" "$LE_DIR/privkey.pem"
+        systemctl enable --now certbot.timer >/dev/null 2>&1 || echo "  ⚠ certbot.timer නෑ - 'certbot renew' cron එකක් දාන්න."
+    else
+        echo "  ⚠ Certbot fail වුණා (port 80 open ද? DNS හරිද?)."
+        echo "  ⚠ Self-signed cert එකක් දානවා. Cloudflare SSL mode = 'Full' (not Strict) කරන්න."
+        mkdir -p "$SS_DIR"
+        [ -f "$SS_DIR/key.pem" ] || openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+            -keyout "$SS_DIR/key.pem" -out "$SS_DIR/cert.pem" -subj "/CN=$DOMAIN_VAL" 2>/dev/null
+        write_nginx_ssl "$DOMAIN_VAL" "$SS_DIR/cert.pem" "$SS_DIR/key.pem"
+    fi
+    nginx_apply
+    setup_firewall
+    echo "  → Verify: https://$DOMAIN_VAL"
+    local code; code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 8 --resolve "$DOMAIN_VAL:443:127.0.0.1" "https://$DOMAIN_VAL/" || true)"
+    echo "     nginx:443 -> app HTTP $code  ($(ss -tlnH 'sport = :443' | wc -l) listener)"
+}
+
+# ─────────────────────────────────────────────
+# CLOUDFLARE CDN WORKER  (B2 private bucket -> Worker -> player)
+# ─────────────────────────────────────────────
+cf_api() { curl -fsS --max-time 20 -H "Authorization: Bearer $CF_TOKEN" "https://api.cloudflare.com/client/v4/$1"; }
+cf_post() { curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/json" --data "$2" "https://api.cloudflare.com/client/v4/$1"; }
+
+# RATE_LIMIT KV namespace: existing wrangler.toml -> .env -> Cloudflare API list/create -> prompt
+resolve_kv_id() {   # $1 = account id (may be empty)
+    local acct="${1:-}" id="" title="$WORKER_NAME-rate-limit"
+    KV_ID=""
+    if [ -f "$CDN_DIR/wrangler.toml" ]; then
+        id="$(sed -nE 's/^[[:space:]]*id[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$CDN_DIR/wrangler.toml" | head -n1)"
+    fi
+    if [ -z "$id" ]; then id="$(get_env CF_KV_NAMESPACE_ID)"; fi
+    if [ -z "$id" ] && [ -n "$acct" ]; then
+        id="$(cf_api "accounts/$acct/storage/kv/namespaces?per_page=100" 2>/dev/null \
+              | jq -r --arg t "$title" '.result[]? | select(.title==$t) | .id' 2>/dev/null | head -n1)"
+        if [ -z "$id" ]; then
+            id="$(cf_post "accounts/$acct/storage/kv/namespaces" "{\"title\":\"$title\"}" 2>/dev/null \
+                  | jq -r '.result.id // empty' 2>/dev/null)"
+            if [ -n "$id" ]; then echo "  ✅ KV namespace created: $title ($id)"; fi
+        fi
+    fi
+    if [ -z "$id" ]; then
+        echo "  ⚠ RATE_LIMIT KV namespace ID auto-detect කරගන්න බැරි වුණා."
+        read -r -p "  KV namespace ID (Enter = KV binding නැතුව deploy): " id || id=""
+    fi
+    KV_ID="$id"
+    if [ -n "$KV_ID" ]; then
+        set_env CF_KV_NAMESPACE_ID "$KV_ID"
+        echo "  ✅ RATE_LIMIT KV: $KV_ID"
+    else
+        echo "  ⚠ KV binding නැතුව deploy කරනවා (Turnstile download rate-limit off)."
+    fi
+    return 0
+}
+
+ensure_node() {   # wrangler ට Node 20+ ඕනේ
+    local v=0
+    if command -v node >/dev/null 2>&1; then
+        v="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+    fi
+    if [ "$v" -lt 20 ]; then
+        echo "  → Node.js 22 (NodeSource) install කරනවා (wrangler සඳහා)..."
+        curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
+        apt-get install -y -qq nodejs
+    fi
+    command -v npx >/dev/null 2>&1 || { echo "  ❌ npx නෑ."; return 1; }
+    return 0
+}
+
+# End-to-end test: B2 write -> /v meta + masked part + bare-URL 404 + bad token 403,
+# then /d + /hls bad-seal probes to prove the media routes are deployed.
+# exit: 0 = /v OK + media routes OK, 3 = /v failed, 4 = /v OK but media routes missing
+verify_cdn() {
+    local py="$WORK_DIR/venv/bin/python" base
+    [ -x "$py" ] || { echo "  ⚠ venv නෑ - verify skip."; return 2; }
+    base="$(get_env CDN_BASE_URL)"; base="${base%/}"
+    echo "  → End-to-end test: $base"
+    local rc=0
+    env B2_ENDPOINT="$(get_env B2_ENDPOINT)" B2_KEY_ID="$(get_env B2_KEY_ID)" \
+        B2_APP_KEY="$(get_env B2_APP_KEY)" B2_BUCKET="$(get_env B2_BUCKET)" \
+        STREAM_SECRET="$(get_env STREAM_SECRET)" CDN_BASE="$base" \
+        SITE_ORIGIN="https://$(get_env DOMAIN)" \
+        "$py" - <<'PY' || rc=$?
+import os, sys, time, hmac, hashlib, json, urllib.request, urllib.error
+import boto3
+from botocore.config import Config
+
+E = os.environ
+region = E["B2_ENDPOINT"].split("//", 1)[-1].split(".")[1]
+kw = dict(signature_version="s3v4", retries={"max_attempts": 2})
+try:   # B2 අලුත් boto3 default checksums අල්ලන්නේ නෑ
+    cfg = Config(request_checksum_calculation="when_required",
+                 response_checksum_validation="when_required", **kw)
+except TypeError:
+    cfg = Config(**kw)
+s3 = boto3.client("s3", endpoint_url=E["B2_ENDPOINT"], region_name=region,
+                  aws_access_key_id=E["B2_KEY_ID"], aws_secret_access_key=E["B2_APP_KEY"], config=cfg)
+bucket, secret, base, origin = E["B2_BUCKET"], E["STREAM_SECRET"], E["CDN_BASE"], E["SITE_ORIGIN"]
+
+slug, msg = "healthcheck", str(int(time.time()))
+key = f"v/{slug}/{msg}"
+body = os.urandom(4096)
+
+def token(ttl=900):
+    exp = int(time.time()) + ttl
+    sig = hmac.new(secret.encode(), f"{slug}:{exp}".encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+def get(url, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 vnet-check", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.read(), None
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), None
+    except Exception as e:
+        return 0, b"", e
+
+def mask_key(tok):
+    raw = (tok or "v").encode()
+    return bytes(raw[i % len(raw)] for i in range(16))
+
+def unmask(data, tok, offset):
+    k = mask_key(tok)
+    return bytes(b ^ k[(offset + i) % 16] for i, b in enumerate(data))
+
+def cleanup():
+    try:
+        r = s3.list_object_versions(Bucket=bucket, Prefix=key)
+        for v in r.get("Versions", []) + r.get("DeleteMarkers", []):
+            if v["Key"] == key:
+                s3.delete_object(Bucket=bucket, Key=key, VersionId=v["VersionId"])
+    except Exception as e:
+        print(f"  ⚠ test object cleanup fail: {e}")
+
+try:
+    s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="video/mp4")
+except Exception as e:
+    print(f"  ❌ B2 write fail (.env හි B2_ENDPOINT / B2_KEY_ID / B2_APP_KEY / B2_BUCKET බලන්න): {e}")
+    sys.exit(2)
+print("  ✅ B2 bucket write OK")
+
+tok = token()
+vurl = f"{base}/v/{slug}/{msg}"
+st, data, err, fails = 0, b"", None, 0
+for i in range(18):                       # custom domain DNS + cert propagate වෙන්න විනාඩි 2-3ක් යන්න පුළුවන්
+    st, data, err = get(f"{vurl}?t={tok}&meta=1", {"Origin": origin})
+    if st == 200:
+        break
+    if st in (403, 404):
+        fails += 1
+        if fails >= 4:
+            break
+    print(f"     … try {i + 1}: HTTP {st or 'no-connection'} {('(' + str(err)[:80] + ')') if err else ''}")
+    time.sleep(10 if st not in (403, 404) else 5)
+
+if st != 200:
+    if st == 0:
+        print(f"  ❌ CDN එකට connect වෙන්න බෑ: {err}")
+        print("     • 'Name or service not known' -> DNS record නෑ (Worker custom domain bind වුණේ නෑ / zone Cloudflare එකේ නෑ)")
+        print("     • SSL error -> hostname එක Universal SSL cover කරන්නේ නෑ (cdn.vnet.store පාවිච්චි කරන්න), නැත්නම් cert තාම හැදෙනවා")
+    elif st == 403:
+        print("  ❌ HTTP 403: Worker එකේ STREAM_SECRET එක .env එකේ එකට වඩා වෙනස්, නැත්නම් Origin allow-list (ALLOWED_ORIGINS) වැරදියි.")
+    elif st == 404:
+        print("  ❌ HTTP 404: Worker එකට B2 object එක කියවන්න බෑ -> Worker secrets B2_KEY_ID/B2_APP_KEY, B2_BUCKET/B2_HOST/B2_REGION බලන්න.")
+    else:
+        print(f"  ❌ HTTP {st}. Worker logs: cd /opt/vnet-cdn-worker && npx wrangler tail")
+    cleanup()
+    sys.exit(3)
+
+try:
+    meta = json.loads(data.decode())
+except Exception:
+    meta = {}
+if meta.get("n") != len(body) or meta.get("c") != "mp4":
+    print(f"  ❌ /v meta mismatch: {data[:120]!r}")
+    cleanup()
+    sys.exit(3)
+print(f"  ✅ /v meta: n={meta.get('n')} c={meta.get('c')}")
+
+st_bare, _, _ = get(f"{vurl}?t={tok}", {"Origin": origin})
+ok_bare = st_bare == 404
+print(("  ✅ " if ok_bare else "  ❌ ") + f"bare /v -> HTTP {st_bare} (404 වෙන්න ඕනේ)")
+
+st_part, part, _ = get(f"{vurl}?t={tok}&part=1&o=0&n=100", {"Origin": origin})
+ok_part = st_part in (200, 206) and len(part) == 100 and unmask(part, tok, 0) == body[:100]
+print(("  ✅ " if ok_part else "  ❌ ") + f"masked part -> HTTP {st_part}, {len(part)} bytes, unmask match={ok_part}")
+
+st_bad, _, _ = get(f"{vurl}?t=1.{'0' * 64}&meta=1", {"Origin": origin})
+ok_bad = st_bad == 403
+print(("  ✅ " if ok_bad else "  ❌ ") + f"bad token -> HTTP {st_bad} (403 වෙන්න ඕනේ)")
+
+# /d + /hls with a valid token but a broken seal: 403 = route is deployed and rejecting bad seals.
+st_d, _, _ = get(f"{base}/d/{slug}/{msg}?t={tok}&e=AAAA&meta=1", {"Origin": origin})
+st_h, _, _ = get(f"{base}/hls/{slug}/{msg}/master.m3u8?t={tok}&e=AAAA", {"Origin": origin})
+ok_media = st_d == 403 and st_h == 403
+print(("  ✅ " if ok_media else "  ⚠ ") +
+      f"/d -> HTTP {st_d}, /hls -> HTTP {st_h} (bad seal -> 403 = media routes deployed)")
+
+cleanup()
+if not (ok_bare and ok_part and ok_bad):
+    sys.exit(3)
+sys.exit(0 if ok_media else 4)
+PY
+    return "$rc"
+}
+
+# return: 0 = deployed+verified (/v), 1 = failed, 2 = skipped
+deploy_cdn_worker() {
+    local k
+    for k in B2_ENDPOINT B2_KEY_ID B2_APP_KEY B2_BUCKET CDN_BASE_URL STREAM_SECRET DOMAIN; do
+        if [ -z "$(get_env "$k")" ]; then
+            echo "  ⚠ .env හි $k නෑ -> CDN worker skip. (Menu 4 -> Menu 5)"
+            return 2
+        fi
+    done
+    check_cdn_host
+
+    local cdn_host b2_host b2_region js="" routes
+    b2_host="$(get_env B2_ENDPOINT)"; b2_host="${b2_host#*://}"; b2_host="${b2_host%%/*}"
+    b2_region="$(sed -nE 's/^s3\.([^.]+)\.backblazeb2\.com$/\1/p' <<<"$b2_host")"
+    if [ -z "$b2_region" ]; then
+        echo "  ❌ B2_ENDPOINT ($b2_host) එකෙන් region එක ගන්න බෑ. (උදා: https://s3.us-east-005.backblazeb2.com)"
+        return 1
+    fi
+    for k in "$WORK_DIR/cdn_worker.js" "$SCRIPT_DIR/cdn_worker.js"; do
+        if [ -f "$k" ]; then js="$k"; break; fi
+    done
+    if [ -z "$js" ]; then echo "  ❌ cdn_worker.js නෑ (release එකේ හෝ install.sh ළඟ දාන්න)."; return 1; fi
+
+    # ── Cloudflare API token ──
+    CF_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
+    if [ -z "$CF_TOKEN" ]; then
+        echo "  ℹ️ Cloudflare API token: dash.cloudflare.com/profile/api-tokens -> 'Edit Cloudflare Workers' template"
+        echo "     (custom domain fail වුණොත් Zone -> DNS -> Edit permission එකත් දාන්න)"
+        read -r -s -p "  Cloudflare API token (Enter = Worker deploy skip): " CF_TOKEN || CF_TOKEN=""
+        echo ""
+    fi
+    if [ -z "$CF_TOKEN" ]; then echo "  ⏭ Worker deploy skip කළා."; return 2; fi
+    if [ "$(cf_api "user/tokens/verify" 2>/dev/null | jq -r '.success // false')" != "true" ]; then
+        echo "  ❌ Cloudflare token එක වලංගු නෑ."; return 1
+    fi
+
+    # account id (token එකට account කීපයක් නම් අහනවා)
+    local acct="${CLOUDFLARE_ACCOUNT_ID:-}" lst n
+    if [ -z "$acct" ]; then
+        lst="$(cf_api "accounts" 2>/dev/null | jq -r '.result[]? | "\(.id) \(.name)"' || true)"
+        n="$(printf '%s' "$lst" | grep -c . || true)"
+        if [ "$n" -eq 1 ]; then
+            acct="${lst%% *}"
+        elif [ "$n" -gt 1 ]; then
+            echo "$lst" | sed 's/^/     /'
+            read -r -p "  Account ID (උඩින් එකක්): " acct || acct=""
+        fi
+    fi
+
+    routes="$(get_env CF_WORKER_ROUTES)"; routes="${routes:-1}"
+
+    # CF_WORKER_ROUTES=0 -> workers.dev host; CDN_BASE_URL ඒකට set කරනවා
+    if [ "$routes" != "1" ] && [ -n "$acct" ]; then
+        local sub wurl
+        sub="$(cf_api "accounts/$acct/workers/subdomain" 2>/dev/null | jq -r '.result.subdomain // empty')"
+        if [ -n "$sub" ]; then
+            wurl="https://$WORKER_NAME.$sub.workers.dev"
+            echo "  ℹ️ workers.dev URL: $wurl"
+            if [ "$(get_env CDN_BASE_URL)" != "$wurl" ]; then
+                set_env CDN_BASE_URL "$wurl"; CDN_ENV_CHANGED=1
+                echo "  ✅ CDN_BASE_URL = $wurl"
+            fi
+        else
+            echo "  ⚠ workers.dev subdomain හොයාගන්න බැරි වුණා - CDN_BASE_URL manual set කරන්න."
+        fi
+    fi
+    cdn_host="$(get_env CDN_BASE_URL)"; cdn_host="${cdn_host#*://}"; cdn_host="${cdn_host%%/*}"
+
+    # hostname එකේ zone එක ඔයාගේ account එකේ තියෙනවද (custom domain mode)
+    if [ "$routes" == "1" ]; then
+        local z="$cdn_host" found="" r
+        while [[ "$z" == *.* ]]; do
+            z="${z#*.}"
+            r="$(cf_api "zones?name=$z" 2>/dev/null | jq -r '.result | length' 2>/dev/null || echo "")"
+            if [ -n "$r" ] && [ "$r" != "null" ] && [ "$r" -gt 0 ] 2>/dev/null; then found="$z"; break; fi
+        done
+        if [ -n "$found" ]; then
+            echo "  ✅ Zone: $found (Cloudflare)"
+        else
+            echo "  ⚠ $cdn_host සඳහා zone එක Cloudflare account එකේ හොයාගන්න බැරි වුණා (token එකට Zone:Read නැතුව වෙන්නත් පුළුවන්)."
+            echo "    Domain එක Cloudflare එකේ add කරලා නැත්නම් custom domain එක වැඩ කරන්නේ නෑ."
+        fi
+    fi
+
+    ensure_node || return 1
+    resolve_kv_id "$acct"
+
+    local allowed dl_per_hour dl_ttl ua
+    allowed="$(get_env ALLOWED_ORIGINS)"; allowed="${allowed:-https://$(get_env DOMAIN)}"
+    dl_per_hour="$(get_env TG_DL_PER_HOUR)"; dl_per_hour="${dl_per_hour:-3}"
+    dl_ttl="$(get_env TG_DL_TICKET_TTL)"; dl_ttl="${dl_ttl:-3600}"
+    ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+    # ── wrangler project (.env එකෙන් generate වෙනවා, ඒ නිසා කවදාවත් වෙනස් වෙන්නේ නෑ) ──
+    mkdir -p "$CDN_DIR"
+    cp -f "$js" "$CDN_DIR/cdn_worker.js"
+    {
+        echo "name = \"$WORKER_NAME\""
+        echo "main = \"cdn_worker.js\""
+        echo "compatibility_date = \"2024-11-01\""
+        if [ "$routes" == "1" ]; then
+            echo "routes = [{ pattern = \"$cdn_host\", custom_domain = true }]"
+        fi
+        echo ""
+        echo "[vars]"
+        echo "B2_BUCKET = \"$(get_env B2_BUCKET)\""
+        echo "B2_HOST = \"$b2_host\""
+        echo "B2_REGION = \"$b2_region\""
+        echo "ALLOWED_ORIGINS = \"$allowed\""
+        echo "TURNSTILE_SITEKEY = \"$(get_env TURNSTILE_SITEKEY)\""
+        echo "DL_PER_HOUR = \"$dl_per_hour\""
+        echo "DL_URL_TTL = \"$dl_ttl\""
+        echo "HLS_MAX_MANIFEST_KB = \"4096\""
+        echo "WORKER_MEDIA_UA = \"$ua\""
+        if [ -n "$KV_ID" ]; then
+            echo ""
+            echo "[[kv_namespaces]]"
+            echo "binding = \"RATE_LIMIT\""
+            echo "id = \"$KV_ID\""
+        fi
+    } > "$CDN_DIR/wrangler.toml"
+
+    echo "  → wrangler deploy ($WORKER_NAME -> $cdn_host)"
+    if ! ( cd "$CDN_DIR" && export CLOUDFLARE_API_TOKEN="$CF_TOKEN" CI=true WRANGLER_SEND_METRICS=false \
+             ${acct:+CLOUDFLARE_ACCOUNT_ID="$acct"} && npx --yes wrangler@"$WRANGLER_VERSION" deploy ); then
+        echo "  ❌ wrangler deploy fail. Token permissions (Workers Scripts:Edit, Zone:DNS:Edit) බලන්න."
+        CF_TOKEN=""
+        return 1
+    fi
+
+    # ── secrets (Worker එක කියවන්නේ bot එකේ .env එකේ එකම STREAM_SECRET එක) ──
+    # Worker එකට වෙනම read-only B2 key එකක් දෙන්න ඕනේ නම් .env එකට B2_READ_KEY_ID / B2_READ_APP_KEY දාන්න.
+    local sf rk ra
+    rk="$(get_env B2_READ_KEY_ID)";  rk="${rk:-$(get_env B2_KEY_ID)}"
+    ra="$(get_env B2_READ_APP_KEY)"; ra="${ra:-$(get_env B2_APP_KEY)}"
+    sf="$(mktemp)"; chmod 600 "$sf"
+    jq -n --arg a "$(get_env STREAM_SECRET)" --arg b "$rk" --arg c "$ra" --arg d "$(get_env TURNSTILE_SECRET)" \
+        '{STREAM_SECRET:$a, B2_KEY_ID:$b, B2_APP_KEY:$c} + (if $d != "" then {TURNSTILE_SECRET:$d} else {} end)' > "$sf"
+    echo "  → Worker secrets upload"
+    if ! ( cd "$CDN_DIR" && export CLOUDFLARE_API_TOKEN="$CF_TOKEN" CI=true WRANGLER_SEND_METRICS=false \
+             ${acct:+CLOUDFLARE_ACCOUNT_ID="$acct"} && npx --yes wrangler@"$WRANGLER_VERSION" secret bulk "$sf" ); then
+        rm -f "$sf"; CF_TOKEN=""; echo "  ❌ secrets upload fail."; return 1
+    fi
+    rm -f "$sf"
+    CF_TOKEN=""
+
+    local vrc=0
+    verify_cdn || vrc=$?
+    case "$vrc" in
+        0) MEDIA_ROUTES_OK=1; return 0 ;;
+        4) MEDIA_ROUTES_OK=0
+           echo "  ⚠ /v verified, but /d + /hls routes 403 (Worker එකේ පරණ version එකක් deploy වෙලා)."
+           return 0 ;;
+        2) MEDIA_ROUTES_OK=0
+           echo "  ⚠ venv නැති නිසා CDN verify skip වුණා."
+           return 0 ;;
+        *) MEDIA_ROUTES_OK=0; return 1 ;;
+    esac
+}
+
+# /v + /d + /hls verify වුණොත් විතරයි WORKER_MEDIA=1 (නැත්නම් VPS fallback)
+auto_worker_media() {
+    if [ "$MEDIA_ROUTES_OK" -ne 1 ]; then
+        echo "  ℹ️ WORKER_MEDIA=$(get_env WORKER_MEDIA) (media routes verify වුණේ නෑ - VPS fallback)."
+        return 0
+    fi
+    if [ "$(get_env WORKER_MEDIA)" != "1" ]; then
+        set_env WORKER_MEDIA 1
+        WORKER_MEDIA_CHANGED=1
+        echo "  ✅ WORKER_MEDIA=1 (Worker /d + /hls verified)."
+    fi
+    return 0
+}
+
+print_cdn_summary() {   # $1 = deploy_cdn_worker return code
+    local tiered="❌ NOT applied"
+    if grep -q 'import tiered_storage as tiered' "$WORK_DIR/stream_bot.py" 2>/dev/null; then tiered="✅ native import"; fi
+    echo " 🎞 Tiered storage       : $tiered"
+    if [ "$MEDIA_ROUTES_OK" -eq 1 ]; then
+        echo " 🧩 Worker media routes  : ✅ verified (/d + /hls)"
+    else
+        echo " 🧩 Worker media routes  : ⏳ not verified (WORKER_MEDIA=$(get_env WORKER_MEDIA))"
+    fi
+    case "$1" in
+        0) echo " ☁️ CDN Worker           : ✅ $(get_env CDN_BASE_URL) (end-to-end tested)" ;;
+        2) echo " ☁️ CDN Worker           : ⏭ skipped (Menu 5 එකෙන් deploy කරන්න)" ;;
+        *) echo " ☁️ CDN Worker           : ❌ failed (උඩ පණිවිඩ බලන්න; Menu 5 එකෙන් ආයෙ try කරන්න)" ;;
+    esac
+}
+
+# ─────────────────────────────────────────────
+# FLOW FUNCTIONS
+# ─────────────────────────────────────────────
+install_system_deps() {
+    echo "[1/8] Installing system dependencies..."
+    ensure_swap
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends \
+        python3 python3-pip python3-venv python3-dev build-essential \
+        nginx certbot python3-certbot-nginx unzip curl jq rsync sqlite3 openssl \
+        ffmpeg dnsutils ca-certificates
+    command -v ffmpeg >/dev/null 2>&1 || echo "  ⚠ ffmpeg නෑ (subtitle burn / remux වැඩ කරන්නේ නෑ)."
+}
+
+load_runtime_vars() {
+    APP_PORT="$(get_env PORT)"; APP_PORT="${APP_PORT:-8080}"
+    DOMAIN_VAL="$(get_env DOMAIN)"; DOMAIN_VAL="${DOMAIN_VAL:-$DEFAULT_DOMAIN}"
+}
+
+start_and_check() {
+    echo "  → Starting $SERVICE_NAME..."
+    systemctl restart "$SERVICE_NAME"
+    if app_healthy; then
+        SWAPPED=0
+        echo "  ✅ App 127.0.0.1:$APP_PORT එකේ answer කරනවා."
+        return 0
+    fi
+    journalctl -u "$SERVICE_NAME" -n 40 --no-pager >&2 || true
+    if [ "$SWAPPED" -eq 1 ]; then SWAPPED=0; rollback; fi
+    echo "❌ $SERVICE_NAME start වුණේ නෑ."; exit 1
+}
+
+deploy_worker_if_configured() {
+    CDN_RC=0
+    if [ -n "$(get_env B2_BUCKET)" ] && [ -n "$(get_env CDN_BASE_URL)" ]; then
+        deploy_cdn_worker || CDN_RC=$?
+        if [ "$CDN_RC" -eq 0 ]; then auto_worker_media; fi
+    else
+        echo "  ℹ️ B2_BUCKET / CDN_BASE_URL .env හි නෑ -> skip (Menu 4 -> Menu 5)."
+        CDN_RC=2
+    fi
+    if [ "$CDN_ENV_CHANGED" -eq 1 ] || [ "$WORKER_MEDIA_CHANGED" -eq 1 ]; then
+        systemctl restart "$SERVICE_NAME"
+        echo "  🔄 CDN env වෙනස් වුණු නිසා $SERVICE_NAME restart කළා."
+    fi
+    return 0
+}
+
+print_final() {
+    echo ""
+    echo "================================================"
+    echo " ✅ DEPLOYMENT COMPLETE!  ($REL_TAG)"
+    echo " 🌐 URL : https://$DOMAIN_VAL"
+    if [ "$APP_IMPORTS_OK" -eq 1 ]; then
+        echo " 🧱 App imports          : ✅ tiered_storage / worker_media / controls"
+    fi
+    print_cdn_summary "${CDN_RC:-2}"
+    echo " 📜 Logs: journalctl -u $SERVICE_NAME -f"
+    echo " 🧪 Tests: $BACKUP_DIR/tests-$TS.log"
+    echo "================================================"
+}
+
+full_install() {
+    install_system_deps
+    echo "[2/8] Downloading latest release..."
+    mkdir -p "$WORK_DIR"
+    fetch_files
+    echo "[3/8] Configuring environment (.env)..."
+    configure_env
+    load_runtime_vars
+    echo "[4/8] Installing Python packages..."
+    install_python "$WORK_DIR/venv"
+    echo "[5/8] Running test suite..."
+    run_tests "$SRC" "$WORK_DIR/venv/bin/python" || exit 1
+    echo "[6/8] Applying files & permissions..."
+    write_service
+    apply_files
+    start_and_check
+    echo "[7/8] Setting up Nginx + SSL for $DOMAIN_VAL ..."
+    echo "  ℹ️ Cloudflare Proxy (orange cloud) නම් SSL mode = Full / Full (strict)."
+    setup_nginx_ssl "$DOMAIN_VAL"
+    echo "[8/8] Cloudflare CDN Worker (B2 hot tier)..."
+    deploy_worker_if_configured
+    print_final
+}
+
+safe_update() {
+    [ -f "$ENV_FILE" ] || { echo "❌ $ENV_FILE නෑ. මුලින් Full Install (Menu 1) run කරන්න."; exit 1; }
+    install_system_deps
+    load_env_defaults
+    load_runtime_vars
+    fetch_files
+    echo "  → Reusing existing venv..."
+    install_python "$WORK_DIR/venv"
+    run_tests "$SRC" "$WORK_DIR/venv/bin/python" || exit 1
+    write_service
+    apply_files
+    start_and_check
+    if [ ! -f "$SITE_FILE" ]; then
+        echo "  → Nginx config නෑ - setup කරනවා."
+        setup_nginx_ssl "$DOMAIN_VAL"
+    else
+        echo "  ℹ️ Nginx unchanged (update mode)."
+    fi
+    deploy_worker_if_configured
+    print_final
+}
+
+full_reinstall() {
+    [ -f "$ENV_FILE" ] || { echo "❌ $ENV_FILE නෑ. මුලින් Full Install (Menu 1) run කරන්න."; exit 1; }
+    echo "  ⚠ Full Reinstall: code + venv අලුතින් හදනවා."
+    echo "     .env / links.db / subs / sessions -> $BACKUP_DIR/full-$TS"
+    local ans=""
+    read -r -p "  Continue? (y/N): " ans || ans=""
+    [[ "$ans" =~ ^[Yy]$ ]] || { echo "  ⏭ cancelled."; return 0; }
+    install_system_deps
+    load_env_defaults
+    load_runtime_vars
+    backup_state
+    fetch_files
+    VENV_NEW="$WORK_DIR/venv.new-$TS"
+    echo "[4/8] Building fresh venv ($VENV_NEW)..."
+    rm -rf "$VENV_NEW"
+    install_python "$VENV_NEW"
+    run_tests "$SRC" "$VENV_NEW/bin/python" || exit 1
+    echo "[6/8] Applying files & swapping venv..."
+    write_service
+    apply_files
+    swap_venv "$VENV_NEW"
+    fix_permissions
+    start_and_check
+    echo "[7/8] Re-applying Nginx + SSL..."
+    setup_nginx_ssl "$DOMAIN_VAL"
+    echo "[8/8] Cloudflare CDN Worker..."
+    deploy_worker_if_configured
+    print_final
+}
+
+config_only() {
+    [ -f "$ENV_FILE" ] || { echo "❌ $ENV_FILE නෑ. මුලින් Full Install (Menu 1) run කරන්න."; exit 1; }
+    configure_env
+    load_runtime_vars
+    fix_permissions
+    systemctl restart "$SERVICE_NAME"
+    echo "✅ .env updated and service restarted."
+    echo "   CDN URL / B2 keys / STREAM_SECRET වෙනස් කළා නම් Menu 5 එකෙන් Worker එකත් update කරන්න."
+}
+
+worker_only() {
+    [ -f "$ENV_FILE" ] || { echo "❌ $ENV_FILE නෑ. මුලින් Full Install (Menu 1) run කරන්න."; exit 1; }
+    load_env_defaults
+    load_runtime_vars
+    CDN_RC=0
+    deploy_cdn_worker || CDN_RC=$?
+    if [ "$CDN_RC" -eq 0 ]; then auto_worker_media; fi
+    fix_permissions
+    systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+    echo ""
+    echo "================================================"
+    print_cdn_summary "$CDN_RC"
+    echo "================================================"
+}
+
+show_status() {
+    systemctl status "$SERVICE_NAME" --no-pager || true
+    systemctl status nginx --no-pager | head -n 5 || true
+    certbot certificates 2>/dev/null | grep -E "Domains|Expiry" || true
+    journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
+    if [ -f "$ENV_FILE" ]; then
+        echo "  WORKER_MEDIA=$(get_env WORKER_MEDIA)  CF_WORKER_ROUTES=$(get_env CF_WORKER_ROUTES)  CDN_BASE_URL=$(get_env CDN_BASE_URL)"
+    fi
+    if [ -x "$WORK_DIR/venv/bin/yt-dlp" ]; then echo "  yt-dlp: $WORK_DIR/venv/bin/yt-dlp"; else echo "  yt-dlp: ❌ missing"; fi
+    if command -v ffmpeg >/dev/null 2>&1; then echo "  ffmpeg: $(ffmpeg -version 2>/dev/null | head -n1)"; else echo "  ffmpeg: ❌ missing"; fi
+}
+
+uninstall_all() {
+    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+    rm -f /etc/systemd/system/${SERVICE_NAME}.service
+    rm -f /etc/nginx/sites-enabled/${SERVICE_NAME} "$SITE_FILE" "$SITE_FILE.bak" "$SNIPPET"
+    systemctl daemon-reload
+    if nginx -t 2>/dev/null; then systemctl reload nginx 2>/dev/null || true; fi
+    read -r -p "Delete all files in $WORK_DIR (DB, subs, session, .env)? (y/n): " DEL_FOLD || DEL_FOLD=""
+    if [ "$DEL_FOLD" == "y" ]; then rm -rf "$WORK_DIR"; fi
+    echo "✅ Uninstall complete. (SSL certs /etc/letsencrypt එකේ ඒ විදියටම තියෙනවා)"
+    echo "   Cloudflare Worker ($WORKER_NAME) ඉවත් කරන්න: cd $CDN_DIR && npx wrangler delete"
+}
+
+# ─────────────────────────────────────────────
+# MAIN MENU
+# ─────────────────────────────────────────────
+check_root
+clear
+echo "================================================"
+echo "   VNET MOVIES - STREAMING SERVER DEPLOYER"
+echo "   Repo : github.com/$GITHUB_REPO"
+echo "================================================"
+echo "1. Full Install        (fresh: .env + systemd + Nginx/SSL + Worker)"
+echo "2. Safe Update         (keep .env/DB/subs/sessions/venv; sync + restart)"
+echo "3. Full Reinstall      (backup state, rebuild venv, resync, full stack)"
+echo "4. Update Config       (.env) & Restart"
+echo "5. Deploy / Fix Cloudflare CDN Worker"
+echo "6. Check Status & Logs"
+echo "7. Uninstall"
+echo "8. Exit"
+echo ""
+read -r -p "Choose an option (1-8): " MAIN_OPT || MAIN_OPT="8"
+
+case "$MAIN_OPT" in
+    1) full_install ;;
+    2) safe_update ;;
+    3) full_reinstall ;;
+    4) config_only ;;
+    5) worker_only ;;
+    6) show_status ;;
+    7) uninstall_all ;;
+    *) exit 0 ;;
+esac
