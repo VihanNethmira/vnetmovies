@@ -54,6 +54,9 @@ TS="$(date +%Y%m%d-%H%M%S)"
 SWAPPED=0
 TURNSTILE_CHANGED=0
 WORKER_NAME_CHANGED=0
+WORKER_DEPLOYED=0          # wrangler deploy + secrets upload both succeeded
+WORKER_LIVE=0              # verify_cdn() confirmed the deployed script answers
+WORKER_STATE_FILE="$CDN_DIR/.worker-state"
 STAGE=""
 SRC=""
 REL_TAG=""
@@ -643,6 +646,43 @@ app_healthy() {
         sleep 1
     done
     return 1
+}
+
+vnet_service_exists() {   # true only when the systemd unit is actually installed
+    local unit_dir="${SERVICE_UNIT_DIR:-/etc/systemd/system}"
+    [ -f "$unit_dir/${SERVICE_NAME}.service" ] && return 0
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1 && return 0
+    systemctl list-unit-files --type=service --no-legend "${SERVICE_NAME}.service" 2>/dev/null \
+        | grep -q "^${SERVICE_NAME}.service" && return 0
+    return 1
+}
+
+service_missing_notice() {
+    echo "  ⚠ $SERVICE_NAME.service systemd එකේ install වෙලා නෑ - restart skip කළා (fatal නෙවෙයි)."
+    echo "     → සම්පූර්ණ install එකක් ඕනේ නම් Menu 1 (Full Install) හෝ Menu 3 (Full Reinstall) run කරන්න."
+    echo "     → Worker-only වෙනස්කම් සඳහා Menu 5 (Deploy / Fix Cloudflare CDN Worker) පාවිච්චි කරන්න."
+}
+
+restart_vnet_service() {   # $1 = 1 -> quiet. rc 0 restarted / 2 skipped (unit missing) / 1 restart failed
+    local quiet="${1:-0}"
+    if ! vnet_service_exists; then
+        service_missing_notice
+        return 2
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$quiet" == "1" ]; then
+        if ! systemctl restart "$SERVICE_NAME" >/dev/null 2>&1; then
+            echo "  ⚠ $SERVICE_NAME restart fail (details: journalctl -u $SERVICE_NAME -n 40)."
+            return 1
+        fi
+    else
+        if ! systemctl restart "$SERVICE_NAME"; then
+            echo "  ⚠ $SERVICE_NAME restart fail (details: journalctl -u $SERVICE_NAME -n 40)."
+            return 1
+        fi
+    fi
+    return 0
 }
 
 # sw.js CRLF guard: හැම \n එකක්ම \r\n එකක් වෙන්න ඕනේ (සහ file එකේ line endings තියෙන්න ඕනේ).
@@ -1559,6 +1599,160 @@ PY
     return "$rc"
 }
 
+# ── Worker deploy helpers (idempotent custom domain + honest status) ──
+cf_worker_domain_rows() {   # $1 account id -> "id<TAB>hostname<TAB>service" (paginated)
+    local acct="$1" body="" page=1 total=1 pages
+    while [ "$page" -le "$total" ]; do
+        if ! body="$(cf_req GET "accounts/$acct/workers/domains?per_page=100&page=$page")"; then
+            cf_perm_hint workers "$CF_HTTP" "$CF_BODY"
+            return 1
+        fi
+        printf '%s' "$body" | jq -r '.result[]? | [(.id // ""), (.hostname // ""), (.service // "")] | @tsv' 2>/dev/null || true
+        pages="$(printf '%s' "$body" | jq -r '.result_info.total_pages // 1' 2>/dev/null || echo 1)"
+        case "$pages" in ''|*[!0-9]*) pages=1 ;; esac
+        [ "$pages" -gt 100 ] && pages=100
+        total="$pages"
+        page=$((page + 1))
+    done
+    return 0
+}
+
+worker_state_value() { sed -nE "s/^$1=(.*)$/\1/p" "$WORKER_STATE_FILE" 2>/dev/null | head -n1; }
+
+worker_previous_name() {   # last name that was successfully deployed (from state file)
+    local name
+    name="$(worker_state_value WORKER_NAME)"
+    [ "$name" != "$WORKER_NAME" ] && printf '%s' "$name"
+}
+
+cf_delete_stale_worker_domains() {   # $1 account id  $2 hostname to keep (empty = routes=0)
+    # Idempotency: a route can only belong to one Worker. Remove a domain still bound
+    # to the OLD worker name, any domain for the current host bound elsewhere, and
+    # leftover domains from the current worker when switching to workers.dev.
+    local acct="$1" keep="${2:-}" prev="${3:-$(worker_previous_name)}" rows="" id host svc drop removed=0
+    [ -n "$acct" ] || return 0
+    rows="$(cf_worker_domain_rows "$acct")" || return 0
+    while IFS=$'\t' read -r id host svc; do
+        [ -n "$id" ] || continue
+        drop=0
+        if [ -n "$prev" ] && [ "$svc" == "$prev" ]; then drop=1; fi
+        if [ "$svc" == "$WORKER_NAME" ] && { [ -z "$keep" ] || [ "$host" != "$keep" ]; }; then drop=1; fi
+        if [ -n "$keep" ] && [ "$host" == "$keep" ] && [ "$svc" != "$WORKER_NAME" ]; then drop=1; fi
+        if [ "$drop" -eq 0 ]; then continue; fi
+        if cf_req DELETE "accounts/$acct/workers/domains/$id" >/dev/null; then
+            echo "  ✅ Removed stale Worker domain: $host (was: ${svc:-unknown})"
+            removed=1
+        else
+            cf_perm_hint workers "$CF_HTTP" "$CF_BODY"
+        fi
+    done <<< "$rows"
+    if [ "$removed" -eq 1 ]; then echo "  ℹ️ Stale custom domains cleaned (idempotent re-deploy)."; fi
+    return 0
+}
+
+cf_delete_old_worker_script() {   # $1 account id  $2 old Worker name -> delete only after a successful new deploy
+    local acct="$1" old="${2:-}" body=""
+    [ -n "$acct" ] && [ -n "$old" ] && [ "$old" != "$WORKER_NAME" ] || return 0
+    if body="$(cf_req DELETE "accounts/$acct/workers/scripts/$old")"; then
+        echo "  ✅ Removed superseded Worker script: $old"
+    else
+        echo "  ⚠ Old Worker script '$old' still exists (manual: npx wrangler delete --name $old)."
+        cf_perm_hint workers "$CF_HTTP" "$CF_BODY"
+    fi
+    return 0
+}
+
+worker_state_fail() {   # $1 deploy rc  $2 first error line -> keep the last known-good state visible
+    local rc="$1" msg="${2:-}" tmp
+    msg="${msg%%$'\n'*}"; msg="${msg:0:300}"
+    tmp="${WORKER_STATE_FILE}.tmp.$$"
+    mkdir -p "$CDN_DIR" 2>/dev/null || true
+    if [ -f "$WORKER_STATE_FILE" ]; then
+        grep -v -E '^(DEPLOYED|LAST_DEPLOY_RC|LAST_DEPLOY_ERROR|CHECKED_AT)=' "$WORKER_STATE_FILE" > "$tmp" 2>/dev/null || true
+    else
+        : > "$tmp"
+    fi
+    {
+        printf 'DEPLOYED=0\n'
+        printf 'LAST_DEPLOY_RC=%s\n' "$rc"
+        printf 'LAST_DEPLOY_ERROR=%s\n' "$msg"
+        printf 'CHECKED_AT=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)"
+    } >> "$tmp"
+    mv -f "$tmp" "$WORKER_STATE_FILE" 2>/dev/null || true
+    chmod 600 "$WORKER_STATE_FILE" 2>/dev/null || true
+}
+
+worker_toml_check() {   # $1 routes(0|1)  $2 cdn_host  $3 KV_ID -> 0 = config clean
+    local routes="$1" host="$2" kv="$3" toml="$CDN_DIR/wrangler.toml" bad=0 url
+    if [ ! -f "$toml" ]; then echo "  ❌ $toml නෑ."; return 1; fi
+    url="$(get_env CDN_BASE_URL)"
+    if [ -z "$WORKER_NAME" ] || ! [[ "$WORKER_NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        echo "  ❌ WORKER_NAME එක වැරදියි: '${WORKER_NAME}'"; bad=1
+    else
+        grep -q "^name = \"$WORKER_NAME\"$" "$toml" || { echo "  ❌ wrangler.toml name එක වැරදියි ($WORKER_NAME)."; bad=1; }
+    fi
+    case "$routes" in
+        0) if grep -q '^routes = ' "$toml"; then echo "  ❌ routes=0 උනත් wrangler.toml එකේ route එකක් තියෙනවා."; bad=1; fi
+           [[ "$url" == *".workers.dev" ]] || echo "  ⚠ CDN_BASE_URL එක workers.dev URL එකක් නෙවෙයි: $url" ;;
+        1) [ -n "$host" ] || { echo "  ❌ routes=1 නමුත් CDN host නෑ."; bad=1; }
+           grep -q "^routes = \[{ pattern = \"$host\", custom_domain = true }\]$" "$toml" \
+               || { echo "  ❌ wrangler.toml custom-domain route එක වැරදියි ($host)."; bad=1; } ;;
+        *) echo "  ❌ CF_WORKER_ROUTES 0 හෝ 1 විය යුතුයි (දැන්: $routes)."; bad=1 ;;
+    esac
+    local key
+    for key in CF_WORKER_ROUTES CDN_BASE_URL B2_BUCKET B2_HOST B2_REGION ALLOWED_ORIGINS \
+               TURNSTILE_SITEKEY DL_PER_HOUR DL_URL_TTL HLS_MAX_MANIFEST_KB WORKER_MEDIA_UA; do
+        grep -q "^$key = " "$toml" || { echo "  ❌ wrangler.toml එකේ $key නෑ."; bad=1; }
+    done
+    grep -q "^CF_WORKER_ROUTES = \"$routes\"$" "$toml" \
+        || { echo "  ❌ wrangler.toml CF_WORKER_ROUTES එක .env එකත් එක්ක නොගැළපේ."; bad=1; }
+    grep -q "^CDN_BASE_URL = \"$url\"$" "$toml" \
+        || { echo "  ❌ wrangler.toml CDN_BASE_URL එක .env එකත් එක්ක නොගැළපේ."; bad=1; }
+    if [ -n "$kv" ]; then
+        if ! cf_hex32 "$kv"; then echo "  ❌ KV ID එක 32-char hex නෙවෙයි: $kv"; bad=1; fi
+        grep -q '^binding = "RATE_LIMIT"$' "$toml" || { echo "  ❌ RATE_LIMIT KV binding නෑ."; bad=1; }
+        grep -q "^id = \"$kv\"$" "$toml" || { echo "  ❌ wrangler.toml KV id එක වැරදියි."; bad=1; }
+    else
+        echo "  ⚠ RATE_LIMIT KV binding නෑ - Turnstile download rate-limit off වෙනවා."
+    fi
+    if [ -n "$CF_ACCOUNT" ]; then
+        if ! cf_hex32 "$CF_ACCOUNT"; then
+            echo "  ❌ CLOUDFLARE_ACCOUNT_ID එක 32-char hex නෙවෙයි - wrangler එකට දෙන්නේ නෑ."; bad=1
+        else
+            grep -q "^# CLOUDFLARE_ACCOUNT_ID = \"$CF_ACCOUNT\"$" "$toml" \
+                || { echo "  ❌ wrangler.toml එකේ CLOUDFLARE_ACCOUNT_ID (env-overridden) සටහන නෑ."; bad=1; }
+        fi
+    fi
+    if [ "$bad" -eq 0 ]; then
+        echo "  ✅ Worker config preflight: name=$WORKER_NAME routes=$routes host=${host:-workers.dev} account=${CF_ACCOUNT:-auto} kv=${kv:-none} url=$url"
+    else
+        echo "  ❌ Worker config preflight failed ($bad issue(s)) - wrangler deploy කරන්නේ නෑ."
+    fi
+    [ "$bad" -eq 0 ]
+}
+
+worker_state_write() {   # $1 = verify_cdn rc (0/2/3/4)
+    local prev; prev="$(worker_state_value WORKER_NAME)"
+    [ "$prev" == "$WORKER_NAME" ] && prev=""
+    mkdir -p "$CDN_DIR" 2>/dev/null || true
+    {
+        printf 'WORKER_NAME=%s\n' "$WORKER_NAME"
+        printf 'PREVIOUS_WORKER_NAME=%s\n' "$prev"
+        printf 'ROUTES=%s\n' "$(get_env CF_WORKER_ROUTES)"
+        printf 'CDN_HOST=%s\n' "$(cdn_host_from_env)"
+        printf 'CDN_BASE_URL=%s\n' "$(get_env CDN_BASE_URL)"
+        printf 'CLOUDFLARE_ACCOUNT_ID=%s\n' "$CF_ACCOUNT"
+        printf 'KV_ID=%s\n' "$KV_ID"
+        printf 'DEPLOYED=%s\n' "$WORKER_DEPLOYED"
+        printf 'WORKER_LIVE=%s\n' "$WORKER_LIVE"
+        printf 'LAST_DEPLOY_RC=0\n'
+        printf 'LAST_DEPLOY_ERROR=\n'
+        printf 'VERIFIED_RC=%s\n' "$1"
+        printf 'CHECKED_AT=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)"
+    } > "$WORKER_STATE_FILE" 2>/dev/null || true
+    chmod 600 "$WORKER_STATE_FILE" 2>/dev/null || true
+}
+
 # return: 0 = deployed+verified (/v), 1 = failed, 2 = skipped
 deploy_cdn_worker() {
     local k
@@ -1593,6 +1787,10 @@ deploy_cdn_worker() {
     local acct="$CF_ACCOUNT" zcdn=""
 
     routes="$(get_env CF_WORKER_ROUTES)"; routes="${routes:-1}"
+    case "$routes" in
+        0|1) ;;
+        *) echo "  ❌ CF_WORKER_ROUTES '$routes' වැරදියි (0 හෝ 1 විය යුතුයි)."; worker_state_fail 1 "invalid CF_WORKER_ROUTES=$routes"; return 1 ;;
+    esac
 
     # CF_WORKER_ROUTES=0 -> workers.dev host; CDN_BASE_URL ඒකට set කරනවා
     if [ "$routes" != "1" ] && [ -n "$acct" ]; then
@@ -1659,11 +1857,16 @@ deploy_cdn_worker() {
         echo "name = \"$WORKER_NAME\""
         echo "main = \"cdn_worker.js\""
         echo "compatibility_date = \"2024-11-01\""
+        echo "# Account ID is exported to wrangler as CLOUDFLARE_ACCOUNT_ID (never a Worker var)."
+        echo "# CLOUDFLARE_ACCOUNT_ID = \"$acct\""
+        echo "# CF_WORKER_ROUTES=0 -> workers.dev, 1 -> custom domain (CDN_BASE_URL / route එක පහළින්)"
         if [ "$routes" == "1" ]; then
             echo "routes = [{ pattern = \"$cdn_host\", custom_domain = true }]"
         fi
         echo ""
         echo "[vars]"
+        echo "CF_WORKER_ROUTES = \"$routes\""
+        echo "CDN_BASE_URL = \"$(get_env CDN_BASE_URL)\""
         echo "B2_BUCKET = \"$(get_env B2_BUCKET)\""
         echo "B2_HOST = \"$b2_host\""
         echo "B2_REGION = \"$b2_region\""
@@ -1681,30 +1884,61 @@ deploy_cdn_worker() {
         fi
     } > "$CDN_DIR/wrangler.toml"
 
-    echo "  → wrangler deploy ($WORKER_NAME -> $cdn_host)"
-    if ! ( cd "$CDN_DIR" && export CLOUDFLARE_API_TOKEN="$CF_TOKEN" CI=true WRANGLER_SEND_METRICS=false \
-             ${acct:+CLOUDFLARE_ACCOUNT_ID="$acct"} && npx --yes wrangler@"$WRANGLER_VERSION" deploy ); then
-        echo "  ❌ wrangler deploy fail."
-        echo "     → Account:Workers Scripts:Edit + Zone:DNS:Edit permissions දීලා ආයෙ try කරන්න."
-        echo "     → details: dash.cloudflare.com/profile/api-tokens"
-        CF_TOKEN=""
+    # Fail BEFORE touching Cloudflare when the generated config is inconsistent.
+    if ! worker_toml_check "$routes" "$cdn_host" "$KV_ID"; then
+        worker_state_fail 1 "wrangler.toml preflight failed"
+        return 1
+    fi
+
+    # Custom domain එක පරණ Worker එකට බැඳිලා තිබ්බොත් wrangler deploy එක සාමාන්‍යයෙන් fail වෙනවා.
+    # API එකෙන් stale bindings අයින් කරනවා (permission නැත්නම් warning එකක් විතරයි - deploy නවත්තන්නේ නෑ).
+    local prev_name; prev_name="$(worker_previous_name)"
+    if [ -n "$acct" ] && [ "$CF_INIT_DONE" -eq 1 ]; then
+        cf_delete_stale_worker_domains "$acct" "$([ "$routes" == "1" ] && printf '%s' "$cdn_host")" "$prev_name" || true
+    fi
+
+    local wrlog; wrlog="$(mktemp)"
+    echo "  → wrangler deploy ($WORKER_NAME -> ${cdn_host:-workers.dev})"
+    if ( cd "$CDN_DIR" && export CLOUDFLARE_API_TOKEN="$CF_TOKEN" CI=true WRANGLER_SEND_METRICS=false \
+             ${acct:+CLOUDFLARE_ACCOUNT_ID="$acct"} && npx --yes wrangler@"$WRANGLER_VERSION" deploy \
+       ) >"$wrlog" 2>&1; then
+        rm -f "$wrlog"
+    else
+        local wr_rc=$?
+        cat "$wrlog" >&2
+        echo "  ❌ wrangler deploy failed (exit $wr_rc). Exact wrangler output is above." >&2
+        echo "     → Required: Account:Workers Scripts:Edit + Zone:DNS:Edit (custom domain)." >&2
+        echo "     → Token permissions: dash.cloudflare.com/profile/api-tokens" >&2
+        worker_state_fail "$wr_rc" "$(grep -v '^$' "$wrlog" | tail -n1)"
+        rm -f "$wrlog"; CF_TOKEN=""
         return 1
     fi
 
     # ── secrets (Worker එක කියවන්නේ bot එකේ .env එකේ එකම STREAM_SECRET එක) ──
     # Worker එකට වෙනම read-only B2 key එකක් දෙන්න ඕනේ නම් .env එකට B2_READ_KEY_ID / B2_READ_APP_KEY දාන්න.
-    local sf rk ra
+    local sf rk ra sflog
     rk="$(get_env B2_READ_KEY_ID)";  rk="${rk:-$(get_env B2_KEY_ID)}"
     ra="$(get_env B2_READ_APP_KEY)"; ra="${ra:-$(get_env B2_APP_KEY)}"
     sf="$(mktemp)"; chmod 600 "$sf"
     jq -n --arg a "$(get_env STREAM_SECRET)" --arg b "$rk" --arg c "$ra" --arg d "$(get_env TURNSTILE_SECRET)" \
         '{STREAM_SECRET:$a, B2_KEY_ID:$b, B2_APP_KEY:$c} + (if $d != "" then {TURNSTILE_SECRET:$d} else {} end)' > "$sf"
+    sflog="$(mktemp)"
     echo "  → Worker secrets upload"
-    if ! ( cd "$CDN_DIR" && export CLOUDFLARE_API_TOKEN="$CF_TOKEN" CI=true WRANGLER_SEND_METRICS=false \
-             ${acct:+CLOUDFLARE_ACCOUNT_ID="$acct"} && npx --yes wrangler@"$WRANGLER_VERSION" secret bulk "$sf" ); then
-        rm -f "$sf"; CF_TOKEN=""; echo "  ❌ secrets upload fail."; return 1
+    if ( cd "$CDN_DIR" && export CLOUDFLARE_API_TOKEN="$CF_TOKEN" CI=true WRANGLER_SEND_METRICS=false \
+             ${acct:+CLOUDFLARE_ACCOUNT_ID="$acct"} && npx --yes wrangler@"$WRANGLER_VERSION" secret bulk "$sf" \
+       ) >"$sflog" 2>&1; then
+        rm -f "$sflog"
+    else
+        local sf_rc=$?
+        cat "$sflog" >&2
+        echo "  ❌ Worker secrets upload failed (exit $sf_rc). Exact wrangler output is above." >&2
+        worker_state_fail "$sf_rc" "$(grep -v '^$' "$sflog" | tail -n1)"
+        rm -f "$sf" "$sflog"; CF_TOKEN=""; return 1
     fi
     rm -f "$sf"
+    # Deploy succeeded: now it is safe to remove a superseded Worker script.
+    WORKER_DEPLOYED=1
+    cf_delete_old_worker_script "$acct" "$prev_name"
 
     # Wrangler custom-domain එක DNS record එකක් නොහැදුවොත් විතරක් proxied A fallback එකක් දානවා.
     # තියෙන record එකක් කවදාවත් overwrite කරන්නේ නෑ (Worker-managed record එක රකින්න).
@@ -1723,15 +1957,19 @@ deploy_cdn_worker() {
     local vrc=0
     verify_cdn || vrc=$?
     case "$vrc" in
-        0) MEDIA_ROUTES_OK=1; return 0 ;;
-        4) MEDIA_ROUTES_OK=0
-           echo "  ⚠ /v verified, but /d + /hls routes 403 (Worker එකේ පරණ version එකක් deploy වෙලා)."
-           return 0 ;;
-        2) MEDIA_ROUTES_OK=0
-           echo "  ⚠ venv නැති නිසා CDN verify skip වුණා."
-           return 0 ;;
-        *) MEDIA_ROUTES_OK=0; return 1 ;;
+        0) MEDIA_ROUTES_OK=1; WORKER_LIVE=1 ;;
+        4) MEDIA_ROUTES_OK=0; WORKER_LIVE=1
+           echo "  ⚠ /v verified, but /d + /hls routes 403 (Worker එකේ පරණ version එකක් deploy වෙලා)." ;;
+        2) MEDIA_ROUTES_OK=0; WORKER_LIVE=0
+           echo "  ⚠ venv නැති නිසා CDN verify skip වුණා." ;;
+        *) MEDIA_ROUTES_OK=0; WORKER_LIVE=0
+           worker_state_write "$vrc"
+           echo "  ❌ CDN end-to-end verify failed (rc=$vrc) - Worker deploy එක සාර්ථක වුණත් traffic තවම හරි නෑ."
+           return 1 ;;
     esac
+    worker_state_write "$vrc"
+    echo "  ✅ Worker deploy recorded: $WORKER_NAME -> $(get_env CDN_BASE_URL) (verify rc=$vrc)."
+    return 0
 }
 
 # /v + /d + /hls verify වුණොත් විතරයි WORKER_MEDIA=1 (නැත්නම් VPS fallback)
@@ -1748,6 +1986,31 @@ auto_worker_media() {
     return 0
 }
 
+worker_status() {   # printed by Menu 6 and by the final deploy summary
+    local name url routes deployed live verified err checked
+    name="$(worker_state_value WORKER_NAME)"; name="${name:-$WORKER_NAME}"
+    url="$(worker_state_value CDN_BASE_URL)"; url="${url:-$(get_env CDN_BASE_URL)}"
+    routes="$(worker_state_value ROUTES)"; routes="${routes:-$(get_env CF_WORKER_ROUTES)}"
+    deployed="$(worker_state_value DEPLOYED)"
+    live="$(worker_state_value WORKER_LIVE)"
+    verified="$(worker_state_value VERIFIED_RC)"
+    err="$(worker_state_value LAST_DEPLOY_ERROR)"
+    checked="$(worker_state_value CHECKED_AT)"
+    echo " ☁️ Worker               : name=$name  url=${url:-<unset>}  routes=${routes:-?}"
+    case "$deployed" in
+        1) echo " 🧱 Worker deploy        : ✅ recorded${checked:+ (checked $checked)}" ;;
+        0) echo " 🧱 Worker deploy        : ❌ not deployed${err:+ — $err}" ;;
+        *) echo " 🧱 Worker deploy        : ⏳ unknown (Menu 5 එකෙන් deploy කරන්න)" ;;
+    esac
+    case "$verified" in
+        0|4) echo " 🔎 Worker /v traffic    : ✅ live (verify rc=$verified)" ;;
+        2) echo " 🔎 Worker /v traffic    : ⏳ not verified (venv missing)" ;;
+        3) echo " 🔎 Worker /v traffic    : ❌ failed (verify rc=3)" ;;
+        *) echo " 🔎 Worker /v traffic    : ⏳ no verification recorded" ;;
+    esac
+    [ "$live" == "1" ] && echo "    → latest deploy confirmed by end-to-end /v test."
+}
+
 print_cdn_summary() {   # $1 = deploy_cdn_worker return code
     local tiered="❌ NOT applied"
     if grep -q 'import tiered_storage as tiered' "$WORK_DIR/stream_bot.py" 2>/dev/null; then tiered="✅ native import"; fi
@@ -1757,10 +2020,11 @@ print_cdn_summary() {   # $1 = deploy_cdn_worker return code
     else
         echo " 🧩 Worker media routes  : ⏳ not verified (WORKER_MEDIA=$(get_env WORKER_MEDIA))"
     fi
+    worker_status
     case "$1" in
-        0) echo " ☁️ CDN Worker           : ✅ $(get_env CDN_BASE_URL) (end-to-end tested)" ;;
-        2) echo " ☁️ CDN Worker           : ⏭ skipped (Menu 5 එකෙන් deploy කරන්න)" ;;
-        *) echo " ☁️ CDN Worker           : ❌ failed (උඩ පණිවිඩ බලන්න; Menu 5 එකෙන් ආයෙ try කරන්න)" ;;
+        0) echo " ☁️ CDN Worker result    : ✅ deploy + verify ok ($(get_env CDN_BASE_URL))" ;;
+        2) echo " ☁️ CDN Worker result    : ⏭ skipped (Menu 5 එකෙන් deploy කරන්න)" ;;
+        *) echo " ☁️ CDN Worker result    : ❌ failed (exact error above; Menu 5 එකෙන් ආයෙ try කරන්න)" ;;
     esac
 }
 
@@ -1791,7 +2055,17 @@ run_cloudflare_setup() {
 
 start_and_check() {
     echo "  → Starting $SERVICE_NAME..."
-    systemctl restart "$SERVICE_NAME"
+    local rc=0
+    restart_vnet_service || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        echo "  ℹ️ Service එක නැති නිසා app health check skip කළා - ඉතුරු steps ඉදිරියට යනවා."
+        return 0
+    fi
+    if [ "$rc" -ne 0 ]; then
+        journalctl -u "$SERVICE_NAME" -n 40 --no-pager >&2 || true
+        if [ "$SWAPPED" -eq 1 ]; then SWAPPED=0; rollback; fi
+        echo "❌ $SERVICE_NAME start වුණේ නෑ. (Menu 3 Full Reinstall එකෙන් ආයෙ හදන්න)"; exit 1
+    fi
     if app_healthy; then
         SWAPPED=0
         echo "  ✅ App 127.0.0.1:$APP_PORT එකේ answer කරනවා."
@@ -1812,8 +2086,9 @@ deploy_worker_if_configured() {
         CDN_RC=2
     fi
     if [ "$CDN_ENV_CHANGED" -eq 1 ] || [ "$WORKER_MEDIA_CHANGED" -eq 1 ]; then
-        systemctl restart "$SERVICE_NAME"
-        echo "  🔄 CDN env වෙනස් වුණු නිසා $SERVICE_NAME restart කළා."
+        if restart_vnet_service 1; then
+            echo "  🔄 CDN env වෙනස් වුණු නිසා $SERVICE_NAME restart කළා."
+        fi
     fi
     return 0
 }
@@ -1921,19 +2196,30 @@ config_only() {
     run_cloudflare_setup
     fix_permissions
     # stream_bot.py reads .env at import (load_dotenv) -> a restart is required for new keys.
-    systemctl restart "$SERVICE_NAME"
-    if app_healthy; then
-        echo "  ✅ $SERVICE_NAME restarted and healthy with the updated .env."
-    else
-        echo "  ⚠ $SERVICE_NAME restart වුණත් health check fail - journalctl -u $SERVICE_NAME බලන්න."
-    fi
+    # BUT Menu 4 may run before Full Install: never let a missing unit abort the config update.
+    local rc=0
+    restart_vnet_service || rc=$?
+    case "$rc" in
+        0)
+            if app_healthy; then
+                echo "  ✅ $SERVICE_NAME restarted and healthy with the updated .env."
+            else
+                echo "  ⚠ $SERVICE_NAME restart වුණත් health check fail - journalctl -u $SERVICE_NAME බලන්න."
+            fi ;;
+        2) echo "  ℹ️ .env සේව් උණා; service restart නැති නිසා app එකට අලුත් values තවම පේන්නේ නෑ." ;;
+        *) echo "  ⚠ $SERVICE_NAME restart fail - .env සේව් උණා, ඉතුරු steps ඉදිරියට යනවා." ;;
+    esac
     # Worker sitekey is a [var] in wrangler.toml: restarting the bot alone leaves the
     # deployed /dl page with the OLD (often empty) sitekey -> TurnstileError in the browser.
     if [ "$TURNSTILE_CHANGED" -eq 1 ] || [ "$WORKER_NAME_CHANGED" -eq 1 ] || turnstile_needs_deploy; then
         echo "  → Worker name / Turnstile keys changed - redeploying Worker + purging cache..."
         deploy_worker_if_configured
     fi
-    echo "✅ .env updated, Cloudflare synced and service restarted."
+    if [ "$rc" -eq 2 ]; then
+        echo "✅ .env updated and Cloudflare synced (service restart skipped - unit missing)."
+    else
+        echo "✅ .env updated, Cloudflare synced and service restarted."
+    fi
     echo "   CDN URL / B2 keys / STREAM_SECRET වෙනස් කළා නම් Menu 5 එකෙන් Worker එකත් update කරන්න."
 }
 
@@ -1946,7 +2232,7 @@ worker_only() {
     deploy_cdn_worker || CDN_RC=$?
     if [ "$CDN_RC" -eq 0 ]; then auto_worker_media; fi
     fix_permissions
-    systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+    restart_vnet_service 1 || true
     echo ""
     echo "================================================"
     print_cdn_summary "$CDN_RC"
@@ -1962,6 +2248,7 @@ show_status() {
         echo "  WORKER_MEDIA=$(get_env WORKER_MEDIA)  CF_WORKER_ROUTES=$(get_env CF_WORKER_ROUTES)  CDN_BASE_URL=$(get_env CDN_BASE_URL)"
         echo "  ORIGIN_IP=$(get_env ORIGIN_IP)  CF_ZONE_ID=$(get_env CF_ZONE_ID)  CF_CDN_ZONE_ID=$(get_env CF_CDN_ZONE_ID)"
     fi
+    worker_status
     if [ -x "$WORK_DIR/venv/bin/yt-dlp" ]; then echo "  yt-dlp: $WORK_DIR/venv/bin/yt-dlp"; else echo "  yt-dlp: ❌ missing"; fi
     if command -v ffmpeg >/dev/null 2>&1; then echo "  ffmpeg: $(ffmpeg -version 2>/dev/null | head -n1)"; else echo "  ffmpeg: ❌ missing"; fi
 }
