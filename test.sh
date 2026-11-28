@@ -695,9 +695,15 @@ crlf_ok() {   # $1 = file
 }
 
 run_tests() {   # $1 = source dir, $2 = python binary
-    local dir="$1" py="$2" log tmp_env=0
+    local dir="$1" py="$2" log tmp_env=0 tmp_installer=0 installer
     if [ "${SKIP_TESTS:-0}" == "1" ]; then echo "  ⏭ Tests skipped (SKIP_TESTS=1)."; return 0; fi
     [ -d "$dir/tests" ] || { echo "  ⚠ tests/ නෑ - test gate skip."; return 0; }
+    # Release zip contains tests/ but not this installer. Stage a temporary copy so
+    # the installer-helper tests can still run against the exact script being executed.
+    installer="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+    if [ -f "$installer" ] && [ ! -f "$dir/install.sh" ]; then
+        if cp -f "$installer" "$dir/install.sh" 2>/dev/null; then tmp_installer=1; fi
+    fi
     mkdir -p "$BACKUP_DIR"
     log="$BACKUP_DIR/tests-$TS.log"
     # tests වලට valid-format .env එකක් ඕනේ (TeleBot token validate කරනවා). Real secrets දාන්නේ නෑ.
@@ -720,6 +726,7 @@ EOF
     local rc=0
     ( cd "$dir" && "$py" -m unittest discover -s tests -v ) >"$log" 2>&1 || rc=$?
     if [ "$tmp_env" -eq 1 ]; then rm -f "$dir/.env"; fi
+    if [ "$tmp_installer" -eq 1 ]; then rm -f "$dir/install.sh"; fi
     if [ "$rc" -eq 0 ]; then
         echo "  ✅ Tests passed ($(grep -cE '\.\.\. ok$' "$log" 2>/dev/null || echo '?') checks)."
         return 0
