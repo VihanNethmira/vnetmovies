@@ -1000,7 +1000,44 @@ ask_origin_ip() {   # explicit confirm/enter; Enter keeps detected/stored value
     return 0
 }
 
+cf_hex32() {   # $1 -> 0 only for a clean 32-character hex id (Cloudflare account / KV namespace)
+    [[ "${1:-}" =~ ^[a-fA-F0-9]{32}$ ]]
+}
+
+cf_sanitize_account_env() {   # drop malformed (raw JSON / truncated) account id from .env
+    local cur
+    cur="$(get_env CLOUDFLARE_ACCOUNT_ID)"
+    if [ -n "$cur" ] && ! cf_hex32 "$cur"; then
+        echo "  ⚠ .env CLOUDFLARE_ACCOUNT_ID එක වැරදි format එකක් (JSON හෝ truncated) - මකනවා."
+        set_env CLOUDFLARE_ACCOUNT_ID ""
+    fi
+}
+
+cf_account_rows() {   # $1 = /accounts JSON -> "id<TAB>name" lines, valid ids only
+    local json="$1" out="" rows=""
+    if command -v jq >/dev/null 2>&1; then
+        out="$(printf '%s' "$json" | jq -r '.result[]? | select(.id != null) | "\(.id)\t\(.name // "")"' 2>/dev/null || true)"
+    fi
+    if [ -z "$out" ] && command -v python3 >/dev/null 2>&1; then
+        out="$(printf '%s' "$json" | python3 -c 'import sys, json
+try:
+    for a in (json.load(sys.stdin).get("result") or []):
+        i = str(a.get("id") or "")
+        if len(i) == 32:
+            print(i + "\t" + str(a.get("name") or ""))
+except Exception:
+    pass' 2>/dev/null || true)"
+    fi
+    local id name
+    while IFS=$'\t' read -r id name; do
+        cf_hex32 "$id" || continue
+        rows+="$id"$'\t'"${name:-}"$'\n'
+    done <<< "$out"
+    printf '%s' "$rows"
+}
+
 cf_init() {   # idempotent: token -> verify -> account. return 0 ok / 1 invalid / 2 skipped
+    local account_name=""
     if [ "$CF_INIT_DONE" -eq 1 ]; then
         [ -n "$CF_TOKEN" ] && return 0
         CF_TOKEN="$(get_env CLOUDFLARE_API_TOKEN)"
@@ -1028,26 +1065,39 @@ cf_init() {   # idempotent: token -> verify -> account. return 0 ok / 1 invalid 
     fi
     echo "  ✅ Cloudflare token verified."
 
+    cf_sanitize_account_env
     CF_ACCOUNT="${CLOUDFLARE_ACCOUNT_ID:-}"
     [ -n "$CF_ACCOUNT" ] || CF_ACCOUNT="$(get_env CLOUDFLARE_ACCOUNT_ID)"
+    cf_hex32 "$CF_ACCOUNT" || CF_ACCOUNT=""
     if [ -z "$CF_ACCOUNT" ]; then
-        local lst n
+        local lst rows n id name
         if lst="$(cf_req GET accounts)"; then
-            n="$(printf '%s' "$lst" | jq -r '.result[]? | "\(.id) \(.name)"' 2>/dev/null | grep -c . || true)"
+            rows="$(cf_account_rows "$lst")"
+            n="$(printf '%s\n' "$rows" | grep -c . || true)"
             if [ "$n" -eq 1 ]; then
-                CF_ACCOUNT="${lst%% *}"
+                CF_ACCOUNT="${rows%%$'\t'*}"
+                account_name="${rows#*$'\t'}"; account_name="${account_name%$'\n'}"
             elif [ "$n" -gt 1 ]; then
-                echo "$lst" | sed 's/^/     /'
+                echo "  Cloudflare accounts:"
+                while IFS=$'\t' read -r id name; do
+                    [ -n "$id" ] || continue
+                    printf '     %s  %s\n' "$id" "${name:-}"
+                done <<< "$rows"
                 read -r -p "  Cloudflare Account ID (from list above): " CF_ACCOUNT || CF_ACCOUNT=""
             fi
         else
             cf_perm_hint accounts "$CF_HTTP" "$CF_BODY"
             echo "     → Set CLOUDFLARE_ACCOUNT_ID in .env (Menu 4) to continue."
         fi
+        if [ -n "$CF_ACCOUNT" ] && ! cf_hex32 "$CF_ACCOUNT"; then
+            echo "  ⚠ Account ID එක වැරදි format එකක් - ignore කළා (32-char hex ඕනේ)."
+            CF_ACCOUNT=""
+        fi
     fi
     if [ -n "$CF_ACCOUNT" ]; then
         set_env CLOUDFLARE_ACCOUNT_ID "$CF_ACCOUNT"
-        echo "  ✅ Cloudflare account: $CF_ACCOUNT"
+        printf '  ✅ Cloudflare account: %s%s\n' "$CF_ACCOUNT" "${account_name:+ ($account_name)}"
+        echo "  ✅ Account ID .env එකට save කළා."
     else
         echo "  ⚠ Account ID නෑ - KV / workers.dev auto-detect සීමා වෙනවා."
     fi
@@ -1167,26 +1217,97 @@ cloudflare_setup() {   # $1 domain  $2 cdn-host  (idempotent, never fatal)
     return 0
 }
 
+cf_kv_rows() {   # $1 = KV namespaces JSON -> "id<TAB>title" lines, valid ids only
+    local json="$1" out="" rows="" id title
+    if command -v jq >/dev/null 2>&1; then
+        out="$(printf '%s' "$json" | jq -r '.result[]? | select(.id != null) | "\(.id)\t\(.title // "")"' 2>/dev/null || true)"
+    fi
+    if [ -z "$out" ] && command -v python3 >/dev/null 2>&1; then
+        out="$(printf '%s' "$json" | python3 -c 'import sys, json
+try:
+    for a in (json.load(sys.stdin).get("result") or []):
+        i = str(a.get("id") or "")
+        if len(i) == 32:
+            print(i + "\t" + str(a.get("title") or ""))
+except Exception:
+    pass' 2>/dev/null || true)"
+    fi
+    while IFS=$'\t' read -r id title; do
+        cf_hex32 "$id" || continue
+        rows+="$id"$'\t'"${title:-}"$'\n'
+    done <<< "$out"
+    printf '%s' "$rows"
+}
+
+cf_kv_find_id() {   # $1 = KV JSON, $2.. = accepted titles -> first matching valid id
+    local json="$1"; shift
+    local rows id title t
+    rows="$(cf_kv_rows "$json")"
+    for t in "$@"; do
+        while IFS=$'\t' read -r id title; do
+            [ -n "$id" ] || continue
+            [ "$title" == "$t" ] && { printf '%s' "$id"; return 0; }
+        done <<< "$rows"
+    done
+    return 1
+}
+
 # RATE_LIMIT KV namespace: existing wrangler.toml -> .env -> Cloudflare API list/create -> prompt
 resolve_kv_id() {   # $1 = account id (may be empty)
-    local acct="${1:-}" id="" title="$WORKER_NAME-rate-limit" body=""
+    local acct="${1:-}" id="" title="$WORKER_NAME-rate-limit" body="" page=1 total=1
     KV_ID=""
     if [ -f "$CDN_DIR/wrangler.toml" ]; then
         id="$(sed -nE 's/^[[:space:]]*id[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$CDN_DIR/wrangler.toml" | head -n1)"
     fi
     if [ -z "$id" ]; then id="$(get_env CF_KV_NAMESPACE_ID)"; fi
+    if [ -z "$id" ]; then id="$(get_env RATE_LIMIT_KV_ID)"; fi
+    cf_hex32 "$id" || id=""
+    if [ -z "$id" ] && ! cf_hex32 "$acct"; then
+        echo "  ⚠ Account ID එක වැරදියි (32-char hex ඕනේ) - KV auto-detect skip."
+        acct=""
+    fi
     if [ -z "$id" ] && [ -n "$acct" ]; then
-        if body="$(cf_req GET "accounts/$acct/storage/kv/namespaces?per_page=100")"; then
-            id="$(printf '%s' "$body" | jq -r --arg t "$title" '.result[]? | select(.title==$t) | .id' 2>/dev/null | head -n1)"
+        local matched=0
+        while [ "$page" -le "$total" ]; do
+            if ! body="$(cf_req GET "accounts/$acct/storage/kv/namespaces?per_page=100&page=$page")"; then
+                cf_perm_hint kv "$CF_HTTP" "$CF_BODY"
+                break
+            fi
+            if id="$(cf_kv_find_id "$body" "$title" RATE_LIMIT)"; then
+                matched=1
+                break
+            fi
+            total="$(printf '%s' "$body" | jq -r '.result_info.total_pages // 1' 2>/dev/null || echo 1)"
+            case "$total" in ''|*[!0-9]*) total=1 ;; esac
+            [ "$total" -gt 100 ] && total=100
+            page=$((page + 1))
+        done
+        if [ "$matched" -eq 1 ]; then
+            echo "  ✅ RATE_LIMIT KV namespace හම්බුණා: $id"
         else
-            cf_perm_hint kv "$CF_HTTP" "$CF_BODY"
-        fi
-        if [ -z "$id" ]; then
             if body="$(cf_req POST "accounts/$acct/storage/kv/namespaces" "{\"title\":\"$title\"}")"; then
-                id="$(printf '%s' "$body" | jq -r '.result.id // empty' 2>/dev/null)"
+                id="$(printf '%s' "$body" | jq -r '.result.id // empty' 2>/dev/null || true)"
+                cf_hex32 "$id" || id=""
                 [ -n "$id" ] && echo "  ✅ KV namespace created: $title ($id)"
             else
-                cf_perm_hint kv "$CF_HTTP" "$CF_BODY"
+                # cf_req ran in a subshell ($( )): read persisted details, not lost globals
+                local err_http err_body
+                err_http="$(cat "$CF_ERR_HTTP" 2>/dev/null || echo 0)"
+                err_body="$(cat "$CF_ERR_BODY" 2>/dev/null || echo '')"
+                if [ "$err_http" == "400" ] && printf '%s' "$err_body" | grep -qi 'already exists'; then
+                    echo "  ℹ KV namespace එක දැනටමත් තියෙනවා - නැවත හොයනවා..."
+                    page=1; total=1; matched=0
+                    while [ "$page" -le "$total" ]; do
+                        body="$(cf_req GET "accounts/$acct/storage/kv/namespaces?per_page=100&page=$page")" || break
+                        if id="$(cf_kv_find_id "$body" "$title" RATE_LIMIT)"; then matched=1; break; fi
+                        total="$(printf '%s' "$body" | jq -r '.result_info.total_pages // 1' 2>/dev/null || echo 1)"
+                        case "$total" in ''|*[!0-9]*) total=1 ;; esac
+                        [ "$total" -gt 100 ] && total=100
+                        page=$((page + 1))
+                    done
+                else
+                    cf_perm_hint kv "$CF_HTTP" "$CF_BODY"
+                fi
             fi
         fi
     fi
@@ -1194,9 +1315,11 @@ resolve_kv_id() {   # $1 = account id (may be empty)
         echo "  ⚠ RATE_LIMIT KV namespace ID auto-detect කරගන්න බැරි වුණා."
         read -r -p "  KV namespace ID (Enter = KV binding නැතුව deploy): " id || id=""
     fi
+    cf_hex32 "$id" || { echo "  ⚠ KV ID එක වැරදි format එකක් - binding නැතුව deploy කරනවා."; id=""; }
     KV_ID="$id"
     if [ -n "$KV_ID" ]; then
         set_env CF_KV_NAMESPACE_ID "$KV_ID"
+        set_env RATE_LIMIT_KV_ID "$KV_ID"
         echo "  ✅ RATE_LIMIT KV: $KV_ID"
     else
         echo "  ⚠ KV binding නැතුව deploy කරනවා (Turnstile download rate-limit off)."
